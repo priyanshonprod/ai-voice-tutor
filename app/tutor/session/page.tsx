@@ -687,17 +687,28 @@ function ActiveSession() {
     const controller = new AbortController()
     abortRef.current = controller
 
-    setStatus('thinking')
+    setStatus('teaching')
     setIsStreaming(true)
 
-    try {
-      const response = await fetch('/api/tutor', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'narrate', topic, currentStepIndex: fromStepIndex, totalSteps: 10, lastBoardText: '' }),
-        signal: controller.signal,
-      })
+    // Kick off Gemini stream in parallel with the canned intro line
+    const fetchPromise = fetch('/api/tutor', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'narrate', topic, currentStepIndex: fromStepIndex, totalSteps: 10, lastBoardText: '' }),
+      signal: controller.signal,
+    })
 
+    // Speak an instant intro while the model warms up — only on first step
+    if (fromStepIndex === 0 && !mutedRef.current) {
+      const intro = `Alright, let's dive into ${topic}. Give me a moment to set up the board.`
+      setLiveTranscript(intro)
+      setInstructorMessages(prev => [...prev, { id: uid('instr'), role: 'instructor', text: intro, timestamp: Date.now() }])
+      try { await speakAndWait(intro) } catch { /* ignore */ }
+      setLiveTranscript('')
+    }
+
+    try {
+      const response = await fetchPromise
       if (!response.ok) throw new Error('Narration fetch failed')
       setStatus('teaching')
 
@@ -891,7 +902,7 @@ export default function SessionPage() {
       <div style={{ width: '100%', height: '100dvh', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#0D0D0D', fontFamily: "'DM Sans', sans-serif" }}>
         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
           <div style={{ width: 32, height: 32, border: '2.5px solid rgba(255, 255, 255, 0.08)', borderTopColor: '#FFFFFF', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }} />
-          <span style={{ fontSize: 14, color: '#9CA3AF' }}>Preparing your session...</span>
+          <span style={{ fontSize: 14, color: '#9CA3AF' }}>Your tutor is getting ready...</span>
           <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
         </div>
       </div>
