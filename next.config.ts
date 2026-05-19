@@ -7,6 +7,7 @@ const nextConfig: NextConfig = {
   experimental: {
     proxyClientMaxBodySize: '200mb',
   },
+  turbopack: {},
 };
 
 export default nextConfig;
