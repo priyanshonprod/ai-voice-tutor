@@ -824,6 +824,9 @@ function ActiveSession() {
   const startNarration = useCallback(async (fromStepIndex: number) => {
     if (narrationActiveRef.current) return
     narrationActiveRef.current = true
+    // Reset spatial registry on fresh session start so prior session data
+    // doesn't bleed into placement logic for the new session
+    _placedBoxes = []
 
     const controller = new AbortController()
     abortRef.current = controller

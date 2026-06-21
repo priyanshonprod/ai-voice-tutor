@@ -120,6 +120,8 @@ ABSOLUTE RULES:
 ✗ NEVER put a shape in the right column (x=560–960)
 ✗ Only ONE title (y=42), ONE subtitle (y=80), ONE formula (y=490) per step
 ✗ Maximum ONE arrow per beat
+✓ MANDATORY: Every shape drawn in the LEFT COLUMN must have at least one text label in the RIGHT COLUMN naming it. If you draw a circle, write "Circle" at x=740, y=120. If you draw a radius line, write "Radius" at x=740, y=160. Teachers ALWAYS label what they draw on the board, including writing the topic title at the top of the lesson.
+✓ MANDATORY: At step 1, always write the lesson title as text at approximately x=480, y=40 (top center) as the very first draw command after {"type":"clear"}.
 
 EXAMPLE — Circles & Tangents, Step 2.
 Circle is drawn at x=80,y=120,w=260,h=260 → center=(210,250), radius=130, bottom=(210,380).
