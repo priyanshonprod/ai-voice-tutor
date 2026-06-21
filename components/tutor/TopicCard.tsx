@@ -31,10 +31,21 @@ export default function TopicCard({
 
   const { color: diffColor, label: diffLabel } = difficultyConfig[difficulty]
 
+  const handleHoverStart = () => {
+    setIsHovered(true)
+    // Prewarm the Vercel function — fire and forget, response discarded
+    fetch('/api/tutor', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic: name, mode: 'narrate', warmup: true }),
+    }).catch(() => { /* warmup is best-effort */ })
+  }
+
   return (
     <button
       onClick={onClick}
-      onMouseEnter={() => setIsHovered(true)}
+      onMouseEnter={handleHoverStart}
+      onTouchStart={handleHoverStart}
       onMouseLeave={() => setIsHovered(false)}
       style={{
         display: 'flex',
