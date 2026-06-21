@@ -476,6 +476,11 @@ function ActiveSession() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
   const handleInterruptRef = useRef<(q: string) => Promise<void>>(() => Promise.resolve())
+  const speechRecognitionRef = useRef<any>(null)
+  const usingSpeechAPIRef = useRef<boolean>(
+    typeof window !== 'undefined' &&
+    !!(window as any).SpeechRecognition || !!(window as any).webkitSpeechRecognition
+  )
 
   useEffect(() => { stepRecordsRef.current = stepRecords }, [stepRecords])
   useEffect(() => { currentStepIndexRef.current = currentStepIndex }, [currentStepIndex])
@@ -522,7 +527,22 @@ function ActiveSession() {
     setIsStreaming(true)
 
     try {
-      const lastBoardText = stepRecordsRef.current.at(-1)?.drawCommands
+      // Serialize last board state as coordinate JSON for spatial context
+      const lastStep = stepRecordsRef.current.at(-1)
+      const lastBoardState = lastStep
+        ? JSON.stringify(
+            lastStep.drawCommands
+              .filter(c => c.type !== 'clear')
+              .map(c => ({
+                type: c.type,
+                x: c.x, y: c.y,
+                ...(c.width != null ? { width: c.width } : {}),
+                ...(c.height != null ? { height: c.height } : {}),
+                ...(c.content != null ? { content: c.content } : {}),
+              }))
+          )
+        : ''
+      const lastBoardText = lastStep?.drawCommands
         .filter(c => c.type === 'text' || c.type === 'formula')
         .map(c => c.content).join('; ') ?? ''
 
@@ -534,6 +554,7 @@ function ActiveSession() {
           currentStepIndex: currentStepIndexRef.current,
           totalSteps: totalExpectedStepsRef.current || 10,
           lastBoardText,
+          lastBoardState,
         }),
       })
 
@@ -543,6 +564,27 @@ function ActiveSession() {
       const aiMsgId = uid('msg')
       setInstructorMessages(prev => [...prev, { id: aiMsgId, role: 'instructor', text: '', timestamp: Date.now() }])
       setDoubtMessages(prev => [...prev, { id: aiMsgId, role: 'ai', text: '', isDoubt: true }])
+
+      // Optimistic TTS: queue sentences as they arrive, chain audio playback
+      let spokenUpTo = 0 // index into fullResponse up to which TTS has been queued
+      let ttsChain: Promise<void> = Promise.resolve()
+      const sentencePattern = /[.?!](?:\s|$)/
+
+      const queueNewSentences = (text: string) => {
+        const remaining = text.slice(spokenUpTo)
+        const match = sentencePattern.exec(remaining)
+        if (!match) return
+        // There's at least one complete sentence
+        const sentenceEnd = spokenUpTo + match.index + match[0].length
+        const sentence = text.slice(spokenUpTo, sentenceEnd).trim()
+        spokenUpTo = sentenceEnd
+        if (sentence) {
+          ttsChain = ttsChain.then(() => speakAndWait(sentence))
+          setStatus('paused') // show speaking state
+        }
+        // Recurse — there may be more complete sentences
+        queueNewSentences(text)
+      }
 
       for await (const chunk of parseSSE(response)) {
         if (chunk.answer) {
@@ -561,16 +603,22 @@ function ActiveSession() {
         setInstructorMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: fullResponse } : m))
         setDoubtMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: fullResponse } : m))
         setLiveTranscript(fullResponse)
+
+        // Fire TTS on each new complete sentence
+        queueNewSentences(fullResponse)
       }
 
       setIsStreaming(false)
 
-      if (fullResponse) {
-        setStatus('paused')
-        setLiveTranscript(fullResponse)
-        await speakAndWait(fullResponse)
-        setLiveTranscript('')
+      // Speak any remaining text that didn't end with punctuation
+      const tail = fullResponse.slice(spokenUpTo).trim()
+      if (tail) {
+        ttsChain = ttsChain.then(() => speakAndWait(tail))
       }
+
+      // Wait for all queued TTS to finish before showing continue prompt
+      await ttsChain
+      setLiveTranscript('')
 
       setWaitingForContinue(true)
       setStatus('paused')
@@ -614,14 +662,83 @@ function ActiveSession() {
   }, [router, cancelCurrentTTS])
 
   // ---- Mic ------------------------------------------------------------------
-  const handleMicToggle = useCallback(async () => {
-    if (isRecording) {
-      if (mediaRecorderRef.current?.state !== 'inactive') mediaRecorderRef.current?.stop()
-      if (micTimeoutRef.current) { clearTimeout(micTimeoutRef.current); micTimeoutRef.current = null }
-      setIsRecording(false)
-      return
+  // Prefer Web Speech API (zero-latency, browser-native STT).
+  // Falls back to MediaRecorder → /api/transcribe if SpeechRecognition is unavailable.
+
+  const startSpeechAPIRecognition = useCallback(() => {
+    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
+    if (!SpeechRecognition) return false
+
+    cancelCurrentTTS()
+    pausedRef.current = true; setIsPaused(true); setStatus('paused')
+    setIsRecording(true)
+    setLiveTranscript('Listening...')
+
+    const rec = new SpeechRecognition()
+    rec.lang = 'en-IN'
+    rec.interimResults = true
+    rec.continuous = false
+    rec.maxAlternatives = 1
+    speechRecognitionRef.current = rec
+
+    let finalTranscript = ''
+
+    rec.onresult = (event: any) => {
+      let interim = ''
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i]
+        if (result.isFinal) {
+          finalTranscript += result[0].transcript
+        } else {
+          interim += result[0].transcript
+        }
+      }
+      // Show interim text as the user speaks
+      setLiveTranscript(finalTranscript + interim || 'Listening...')
     }
 
+    rec.onend = async () => {
+      speechRecognitionRef.current = null
+      setIsRecording(false)
+      const trimmed = finalTranscript.trim()
+      if (!trimmed || trimmed.length < 2) {
+        setLiveTranscript('No speech detected. Try again.')
+        setTimeout(() => setLiveTranscript(''), 3000)
+        return
+      }
+      const lower = trimmed.toLowerCase()
+      if (lower.includes('continue') || lower.includes('yes') || lower.includes('go ahead') || lower.includes('carry on')) {
+        handleResume(); return
+      }
+      await handleInterruptRef.current(trimmed)
+    }
+
+    rec.onerror = (event: any) => {
+      console.warn('SpeechRecognition error:', event.error)
+      speechRecognitionRef.current = null
+      setIsRecording(false)
+      if (event.error === 'not-allowed') {
+        setLiveTranscript('Mic access denied.')
+      } else if (event.error !== 'no-speech') {
+        setLiveTranscript('Could not understand. Try again.')
+      } else {
+        setLiveTranscript('')
+      }
+      setTimeout(() => setLiveTranscript(''), 3000)
+    }
+
+    rec.start()
+
+    // Safety timeout — stop after 30s
+    micTimeoutRef.current = setTimeout(() => {
+      try { rec.stop() } catch { /* already stopped */ }
+      setIsRecording(false)
+    }, 30000)
+
+    return true
+  }, [cancelCurrentTTS, handleResume])
+
+  const startMediaRecorderFallback = useCallback(async () => {
     cancelCurrentTTS()
 
     let stream: MediaStream
@@ -677,7 +794,31 @@ function ActiveSession() {
       if (mediaRecorderRef.current?.state !== 'inactive') mediaRecorderRef.current?.stop()
       setIsRecording(false)
     }, 30000)
-  }, [isRecording, cancelCurrentTTS, handleResume])
+  }, [cancelCurrentTTS, handleResume])
+
+  const handleMicToggle = useCallback(async () => {
+    if (isRecording) {
+      // Stop whichever recorder is active
+      if (speechRecognitionRef.current) {
+        try { speechRecognitionRef.current.stop() } catch { /* ignore */ }
+        speechRecognitionRef.current = null
+      }
+      if (mediaRecorderRef.current?.state !== 'inactive') mediaRecorderRef.current?.stop()
+      if (micTimeoutRef.current) { clearTimeout(micTimeoutRef.current); micTimeoutRef.current = null }
+      setIsRecording(false)
+      return
+    }
+
+    // Detect SpeechRecognition support at call time (not at module load)
+    const hasSpeechAPI = typeof window !== 'undefined' &&
+      ((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition)
+
+    if (hasSpeechAPI) {
+      startSpeechAPIRecognition()
+    } else {
+      await startMediaRecorderFallback()
+    }
+  }, [isRecording, startSpeechAPIRecognition, startMediaRecorderFallback])
 
   // ---- Narration loop -------------------------------------------------------
   const startNarration = useCallback(async (fromStepIndex: number) => {

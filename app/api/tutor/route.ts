@@ -12,6 +12,7 @@
 import { NextRequest } from 'next/server';
 import { streamText } from 'ai';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
+import { createOpenAI } from '@ai-sdk/openai';
 import { apiError } from '@/lib/server/api-response';
 import { createLogger } from '@/lib/logger';
 
@@ -31,9 +32,11 @@ interface TutorRequest {
   currentStepIndex: number;
   totalSteps: number;
   lastBoardText: string;
+  lastBoardState?: string;
   studentQuestion?: string;
   memoryContext?: string;
   mode: TutorMode;
+  warmup?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -180,6 +183,12 @@ Previous session notes: ${req.memoryContext ?? 'None'}`;
 }
 
 function buildInterruptPrompt(req: TutorRequest): string {
+  const boardContext = req.lastBoardState
+    ? `Current board state (JSON): ${req.lastBoardState}. Place your answer diagram in canvas zones NOT occupied by existing elements. The canvas is 960×540. Avoid x/y ranges already used.`
+    : req.lastBoardText
+      ? `Last board text: ${req.lastBoardText}`
+      : '';
+
   return `Student paused the lesson on "${req.topic}" and asked: "${req.studentQuestion ?? ''}"
 
 You are Sal — warm, encouraging. Answer in 2-3 SHORT sentences. End with "Does that make sense?"
@@ -201,6 +210,8 @@ Rules:
 - Connector arrows: from x=580,y=<label_y> → to the shape edge. color="#74B9FF", arrowEnd:true
 - NEVER put two text elements at the same y. NEVER put a shape inside another shape's bounding box.
 - Wrong approach: color="#FF6B6B". Right approach: color="#4ADE80".
+
+${boardContext}
 
 Do NOT continue the lesson. Only address this doubt.`;
 }
@@ -260,6 +271,11 @@ export async function POST(req: NextRequest) {
   try {
     const body: TutorRequest = await req.json();
 
+    // --- Warmup early return — just loading route modules is enough to warm the function pool ---
+    if (body.warmup === true) {
+      return new Response(null, { status: 204 });
+    }
+
     // --- Validate required fields ---
     if (!body.topic) {
       return apiError('MISSING_REQUIRED_FIELD', 400, 'Missing required field: topic');
@@ -288,22 +304,36 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // --- Resolve Google provider ---
-    const apiKey = process.env.GOOGLE_API_KEY;
-    if (!apiKey) {
-      return apiError('MISSING_API_KEY', 401, 'GOOGLE_API_KEY is not configured');
-    }
-
-    const google = createGoogleGenerativeAI({ apiKey });
-
     const systemPrompt = getSystemPrompt(body);
     const userMessage = getUserMessage(body);
 
     log.info(`Tutor request: mode=${body.mode}, topic=${body.topic}, step=${body.currentStepIndex}/${body.totalSteps}`);
 
+    // --- Resolve model: interrupt → Groq llama-3.3-70b, narrate/memory → Gemini 2.5 Flash-Lite ---
+    let model;
+
+    if (body.mode === 'interrupt') {
+      const groqApiKey = process.env.GROQ_API_KEY;
+      if (!groqApiKey) {
+        return apiError('MISSING_API_KEY', 401, 'GROQ_API_KEY is not configured');
+      }
+      const groq = createOpenAI({
+        apiKey: groqApiKey,
+        baseURL: 'https://api.groq.com/openai/v1',
+      });
+      model = groq('llama-3.3-70b-versatile');
+    } else {
+      const googleApiKey = process.env.GOOGLE_API_KEY;
+      if (!googleApiKey) {
+        return apiError('MISSING_API_KEY', 401, 'GOOGLE_API_KEY is not configured');
+      }
+      const google = createGoogleGenerativeAI({ apiKey: googleApiKey });
+      model = google('gemini-2.5-flash-lite-preview-06-17');
+    }
+
     // --- Stream the response ---
     const result = streamText({
-      model: google('gemini-2.5-flash'),
+      model,
       system: systemPrompt,
       prompt: userMessage,
     });
