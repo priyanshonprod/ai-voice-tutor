@@ -2,6 +2,10 @@
 
 import React, { useState } from 'react'
 
+// Module-level guard: warmup fires at most once per browser session across all cards.
+// Prevents repeated POSTs on mouse-enter from pegging CPU and thrashing Turbopack workers.
+let warmupFired = false
+
 type Difficulty = 'easy' | 'medium' | 'hard'
 
 interface TopicCardProps {
@@ -33,12 +37,19 @@ export default function TopicCard({
 
   const handleHoverStart = () => {
     setIsHovered(true)
-    // Prewarm the Vercel function — fire and forget, response discarded
-    fetch('/api/tutor', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ topic: name, mode: 'narrate', warmup: true }),
-    }).catch(() => { /* warmup is best-effort */ })
+    if (!warmupFired) {
+      warmupFired = true
+      try {
+        fetch('/api/tutor', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ topic: name, mode: 'narrate', warmup: true }),
+          keepalive: true,
+        }).catch(() => { /* warmup is best-effort */ })
+      } catch {
+        // Silent failure — warmup is non-critical
+      }
+    }
   }
 
   return (
