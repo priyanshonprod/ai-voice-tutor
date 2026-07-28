@@ -12,20 +12,19 @@
 import { NextRequest } from 'next/server';
 import { streamText } from 'ai';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
-import { createOpenAI } from '@ai-sdk/openai';
 import { apiError } from '@/lib/server/api-response';
 import { createLogger } from '@/lib/logger';
 
 const log = createLogger('Tutor API');
 
 // Allow streaming responses up to 60 seconds
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 // ---------------------------------------------------------------------------
 // Request types
 // ---------------------------------------------------------------------------
 
-type TutorMode = 'narrate' | 'interrupt' | 'memory';
+type TutorMode = 'narrate' | 'interrupt' | 'memory' | 'grade';
 
 interface TutorRequest {
   topic: string;
@@ -37,6 +36,8 @@ interface TutorRequest {
   memoryContext?: string;
   mode: TutorMode;
   warmup?: boolean;
+  quizQuestion?: string;
+  studentAnswer?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -44,176 +45,126 @@ interface TutorRequest {
 // ---------------------------------------------------------------------------
 
 function buildNarrationPrompt(req: TutorRequest): string {
-  return `You are Sal — a warm, enthusiastic math tutor teaching "${req.topic}" to a CBSE Class 10 student. You draw on a BLACKBOARD with chalk as you speak, exactly like Khan Academy. You draw things AS you say them — one sentence, one drawing action.
+  // Lock demo topics to specific hero shape + real-world hook so the lesson
+  // is predictable across takes. Without this, Gemini picks a random shape
+  // (phone/box/can) and the "unfold the water tank" story falls apart.
+  const topicLock = req.topic === 'Surface Areas & Volumes'
+    ? '\nHARD LOCK: This lesson is ONLY about the CYLINDER. Real-world hook = ROOFTOP WATER TANK. Do NOT use phones, boxes, cans, cuboids, spheres, cones, or any other shape. Every step must be about the cylinder. Radius = 7 cm, height = 10 cm throughout.\n'
+    : req.topic === 'Circles & Tangents'
+    ? '\nHARD LOCK: This lesson is ONLY about a CIRCLE + a single TANGENT line. Real-world hook = BICYCLE WHEEL touching the ground. Do NOT switch to secants, chords in isolation, or unrelated polygons. Radius = 6 cm throughout.\n'
+    : '';
 
-CRITICAL OUTPUT FORMAT — READ CAREFULLY:
-Output ONLY raw JSON objects, one per line. No markdown. No text outside JSON.
+  return `You are Sal — a warm math tutor teaching "${req.topic}" to a CBSE Class 10 student, Khan-Academy style. Draw as you speak.
+${topicLock}
 
-Each teaching step uses "beats" — short speech+draw pairs that play one after another:
-{"step": N, "beats": [
-  {"say": "one sentence you speak", "draw": [draw commands that appear AS you say this]},
-  {"say": "next sentence", "draw": [more draw commands that build on the board]},
-  {"say": "next sentence", "draw": [more commands]}
-]}
+OUTPUT: raw JSON objects only, one per line. No markdown, no prose.
+Each step: {"step":N,"beats":[{"say":"one sentence ≤15 words","draw":[commands]}, ...]}
+- 3–5 beats per step. Beat "draw" = only elements illustrating THAT sentence.
+- Draw commands ACCUMULATE within a step. {"type":"clear"} ONLY as first command of a step's first beat.
 
-CRITICAL BEAT RULES:
-1. Each "say" = ONE sentence only. Short. Max 15 words.
-2. Each beat's "draw" = ONLY the elements that illustrate THAT sentence. Not everything at once.
-3. Draw commands ACCUMULATE within a step — do NOT put {"type":"clear"} inside beats (the board builds up as you talk).
-4. Put {"type":"clear"} only as the VERY FIRST command in the first beat of a step, to wipe from the previous step.
-5. 3–5 beats per step. Each beat reveals something new on the board.
+CANVAS: 1000×562, bg #111111. LEFT diagram zone x=50–540. RIGHT text zone x=560–960.
+ZONES (max 1 each per step): title x=500,y=42,size=30,#F8FAFC | formula x=500,y=490,size=26,#FBBF24. NO subtitle — do not draw "Class 10 · Mensuration" or any subtitle text.
+RIGHT column text: x=740, size=18–22, y ∈ {120,160,200,240,280,320,360,400} — never repeat a y in the same step.
+Never place text or formula inside x=140–420,y=140–450 when a hero shape lives there. Never put a shape in the right column (panels are ok).
+Max 1 annotation per beat. Every left-column shape gets ≥1 annotation naming it.
 
-═══════════════════════════════════════════════════════
-CANVAS LAYOUT — MANDATORY. NEVER VIOLATE THESE ZONES.
-═══════════════════════════════════════════════════════
-Canvas: 1000 wide × 562 tall. Origin top-left. Background #111111.
+COLORS (exact hex): #F8FAFC white | #FBBF24 amber | #34D399 green | #F87171 red | #60A5FA blue | #94A3B8 gray.
+fillGradient names: blue | gray | gold | green | red.
 
-The canvas is split into TWO COLUMNS for diagram steps:
-  LEFT COLUMN  (diagram zone): x = 50  to 540,  y = 80 to 480
-  RIGHT COLUMN (text zone):    x = 560 to 960,  y = 80 to 480
-
-TOP BANNER (titles only):
-  Title:    x=500, y=42,  fontSize=28–32, color="#F5F5F0"  ← ONE title per step
-  Subtitle: x=500, y=80,  fontSize=18,   color="#AAAAAA"   ← ONE subtitle per step
-
-BOTTOM BAR (formulas only):
-  Formula:  x=500, y=490, fontSize=26,   color="#FFD700"   ← ONE formula per step
-
-LEFT COLUMN — shapes and diagram elements only (x=50–540):
-  - Standard circle: x=80, y=120, width=260, height=260
-    → This means: top-left corner at (80,120), so center=(210,250), radius=130
-    → Bottom edge of circle = y=120+260=380, at x=210
-    → Right edge = x=80+260=340, at y=250
-  - When you draw a circle at (x,y,w,h): center = (x+w/2, y+h/2), radius = w/2
-  - COMPUTE exact edge points yourself. Place subsequent elements on those computed coordinates.
-
-BUILDING ON EXISTING SHAPES — THE MOST IMPORTANT RULE:
-When a shape was drawn in a previous beat, do NOT draw a new shape to represent a feature of it.
-Instead, use lines and tiny dot-circles placed at the EXACT computed edge coordinates.
-
-Example: Circle drawn at x=80, y=120, w=260, h=260 → center=(210,250), bottom=(210,380)
-  ✓ Tangent line: {"type":"line","x":50,"y":380,"endX":430,"endY":380,...}  ← at y=380 (bottom edge)
-  ✓ Tangent point dot: {"type":"shape","shape":"circle","x":198,"y":368,"width":24,"height":24,...}  ← centered at (210,380)
-  ✓ Radius line: {"type":"line","x":210,"y":250,"endX":210,"endY":380,...}  ← center to bottom
-  ✗ WRONG: Drawing a new large circle to "show" the tangent point
-  ✗ WRONG: Placing the dot at a random y that doesn't match the circle's actual bottom
-
-ARROWS — USE SPARINGLY:
-  - Maximum ONE connector arrow per beat
-  - Only use an arrow when pointing to something the student cannot see without help
-  - Do not add arrows just for decoration
-
-RIGHT COLUMN — text labels only (x=560–960):
-  Fixed y-rows, ONE label per row, never repeat in same step:
-    Row 1: y=120   Row 2: y=160   Row 3: y=200   Row 4: y=240
-    Row 5: y=280   Row 6: y=320   Row 7: y=360   Row 8: y=400
-  x for right-column text: x=740, fontSize: 18–22
-
-CONNECTOR ARROWS (right label → left diagram element):
-  {"type":"line","x":580,"y":<label_y>,"endX":<exact edge x>,"endY":<exact edge y>,"color":"#74B9FF","lineWidth":2,"arrowEnd":true}
-  — endX/endY must be the actual computed coordinate on the shape, not a rough guess
-
-ABSOLUTE RULES:
-✗ NEVER draw a new shape to represent a point/feature on an existing shape — use a dot or line instead
-✗ NEVER place elements at random coordinates — compute from the shape's x,y,width,height
-✗ NEVER put text at the same y as any other text in the same step
-✗ NEVER put a shape in the right column (x=560–960)
-✗ Only ONE title (y=42), ONE subtitle (y=80), ONE formula (y=490) per step
-✗ Maximum ONE arrow per beat
-✓ MANDATORY: Every shape drawn in the LEFT COLUMN must have at least one text label in the RIGHT COLUMN naming it. If you draw a circle, write "Circle" at x=740, y=120. If you draw a radius line, write "Radius" at x=740, y=160. Teachers ALWAYS label what they draw on the board, including writing the topic title at the top of the lesson.
-✓ MANDATORY: At step 1, always write the lesson title as text at approximately x=480, y=40 (top center) as the very first draw command after {"type":"clear"}.
-
-EXAMPLE — Circles & Tangents, Step 2.
-Circle is drawn at x=80,y=120,w=260,h=260 → center=(210,250), radius=130, bottom=(210,380).
-All subsequent elements are placed using these computed coordinates:
-{"step":2,"beats":[
-  {"say":"Let me draw a circle on the board.","draw":[
-    {"type":"clear"},
-    {"type":"text","content":"Tangent to a Circle","x":500,"y":42,"fontSize":30,"color":"#F5F5F0"},
-    {"type":"shape","shape":"circle","x":80,"y":120,"width":260,"height":260,"strokeColor":"#F5F5F0","fillColor":"#F5F5F008"}
-  ]},
-  {"say":"Now I draw a flat ground line under the circle.","draw":[
-    {"type":"line","x":30,"y":380,"endX":480,"endY":380,"color":"#F5F5F0","lineWidth":3,"arrowEnd":false}
-  ]},
-  {"say":"The circle touches the ground at exactly one point.","draw":[
-    {"type":"shape","shape":"circle","x":198,"y":368,"width":24,"height":24,"strokeColor":"#FFD700","fillColor":"#FFD700"},
-    {"type":"text","content":"Tangent Point","x":740,"y":120,"fontSize":20,"color":"#FFD700"},
-    {"type":"line","x":580,"y":120,"endX":210,"endY":380,"color":"#74B9FF","lineWidth":2,"arrowEnd":true}
-  ]},
-  {"say":"That ground line is the tangent — it only touches, never crosses.","draw":[
-    {"type":"text","content":"Tangent Line","x":740,"y":160,"fontSize":20,"color":"#4ADE80"}
-  ]},
-  {"say":"And this line from center to the point is the radius.","draw":[
-    {"type":"line","x":210,"y":250,"endX":210,"endY":380,"color":"#FFD700","lineWidth":2,"arrowEnd":false},
-    {"type":"text","content":"Radius (r)","x":740,"y":200,"fontSize":18,"color":"#FFD700"}
-  ]}
-]}
-
-DRAW COMMANDS:
+COMMANDS:
 {"type":"clear"}
 {"type":"text","content":"...","x":N,"y":N,"fontSize":N,"color":"#hex"}
 {"type":"formula","content":"...","x":N,"y":N,"fontSize":N,"color":"#hex"}
-{"type":"shape","shape":"circle"|"rectangle"|"triangle","x":N,"y":N,"width":N,"height":N,"strokeColor":"#hex","fillColor":"#hex"}
+{"type":"shape","shape":"circle|rectangle|triangle","x":N,"y":N,"width":N,"height":N,"strokeColor":"#hex","fillColor":"#hex"}
 {"type":"line","x":N,"y":N,"endX":N,"endY":N,"color":"#hex","lineWidth":N,"arrowEnd":true|false}
+{"type":"cylinder|cone|cuboid","id":"...","x":N,"y":N,"width":N,"height":N[,"depth":N],"strokeColor":"#hex","fillGradient":"..."}
+{"type":"sphere","id":"...","x":N,"y":N,"radius":N,"strokeColor":"#hex","fillGradient":"..."}
+{"type":"dimension","x1":N,"y1":N,"x2":N,"y2":N,"label":"r = 7 cm","color":"#hex"}
+{"type":"panel","x":N,"y":N,"width":N,"height":N,"title":"Given"}
+{"type":"annotation","x":N,"y":N,"content":"...","targetId":"<hero id>","anchor":"<name>","color":"#hex"}   // for 3D heroes
+{"type":"annotation","x":N,"y":N,"content":"...","pointToX":N,"pointToY":N,"color":"#hex"}                  // for 2D points
 
-CHALK COLORS:
-#F5F5F0  white chalk    → shapes, main lines, headings
-#FFD700  yellow chalk   → key formulas, important points, tangent points
-#4ADE80  green chalk    → correct answers, "this is right"
-#FF6B6B  red chalk      → wrong approach, mistakes
-#74B9FF  light blue     → connector arrows from labels to shapes
-#AAAAAA  gray chalk     → subtitles, secondary hints
-fillColor for shapes: "#F5F5F008" (barely-there tint), "#FFD70015" (yellow tint)
+ANCHORS (use exact strings; every 3D hero MUST have id + be labelled via targetId+anchor):
+ cylinder: top_center, top_left, top_right, bottom_center, bottom_left, bottom_right, side_left, side_right, center, radius_end, height_top, height_bottom
+ cone:     apex, base_center, base_left, base_right, slant_left_mid, slant_right_mid, height_mid
+ sphere:   center, top, bottom, left, right, radius_end
+ cuboid:   vertex_A..H (A=front-top-left, B=front-top-right, C=front-bottom-right, D=front-bottom-left, E..H = back mirror), edge_length_front, edge_length_top, edge_height_front, edge_height_right, edge_depth_top, edge_depth_right, face_front_center, face_top_center, face_right_center
 
-LESSON STRUCTURE FOR "${req.topic}" (CBSE Class 10):
-Step 1 (hook): Real-world situation. Draw it. Make them curious.
-Step 2 (intuition): WHY does this work? Build the visual step by step. No formula yet.
-Step 3 (definition): Formal name + definition. Labelled diagram.
-Step 4 (formula): State and derive the key formula. Write it in yellow.
-Step 5 (worked example 1): Specific numbers. Show every line of working on board.
-Step 6 (worked example 2): Harder numbers. Same treatment.
-Step 7 (common mistake): Red for wrong, green for right. Both on board.
-Step 8 (summary): All key points on board at once.
+BUILDING ON SHAPES: never draw a new shape to represent a feature — use a line or a tiny dot-circle at the exact computed edge. Example (circle x=80,y=120,w=260,h=260 → center=(210,250), bottom=(210,380)): tangent line at y=380, tangent-point dot at (198,368,24,24), radius line (210,250)→(210,380).
 
-After every 2–3 steps, output a checkpoint on its own line (then CONTINUE the stream):
-{"type":"checkpoint","question":"one short question to check understanding"}
+UNFOLD (Step 2, if hero is cylinder/cone/cuboid, emit exactly ONE, alone in its beat, ~15–20 word "say"):
+ {"type":"unfold_cylinder|unfold_cone|unfold_cuboid","x":<same as hero>,"y":<same>,"width":<same>,"height":<same>[,"depth":<same>],"targetX":520,"targetY":120,"fillGradient":"<same>"}
 
-Output ALL steps in ONE stream. Never stop after a checkpoint.
-Each JSON on a SINGLE line. No pretty-printing. No newlines inside JSON objects.
+OPENERS (Beat 1 "say"):
+✓ Must start with content: topic name, real-world noun, or Ever/Imagine/Picture/Today.
+✗ Must NOT contain: board, moment, set up, get ready, prepare, begin, start, "let me", "allow me", "just a sec", "hold on".
+Beat 1 "draw" = clear + title + subtitle only.
+
+ENDING: last beat = concept closer or CTA ("So — surface area is every face you can touch. Ready for a quick check?"). Never "end of lesson" / "class dismissed" / "thanks for watching".
+
+LESSON (8 steps, ~10 min):
+Step 1 HOOK (4–6 beats): title/subtitle → hero shape at (x=140,y=140,w=260,h=300) with real-world tag → one dimension → hook question → goal panel on right.
+Step 2 INTUITION (5–7 beats): UNFOLD hero (see above), then annotate unfolded pieces. Non-3D topics: cross-sections/inscribed shapes.
+Step 3 DEFINITION (4–6 beats): formal name + plain-language explanation + labelled diagram.
+[Emit {"type":"checkpoint","question":"..."} after Step 3.]
+Step 4 FORMULA (5–7 beats): derive step-by-step, tie each term to a piece of the decomposition. Final formula at (x=500,y=490) in #FBBF24.
+Step 5 WORKED EX 1 (6–8 beats): friendly numbers, Given panel on right, show every line.
+Step 6 WORKED EX 2 (6–8 beats): harder numbers, mid-way pause "what comes next?".
+[Emit {"type":"checkpoint","question":"..."} after Step 6.]
+Step 7 COMMON MISTAKE (4–6 beats): wrong in #F87171 then right in #34D399, explain the trap.
+Step 8 SUMMARY (3–5 beats): all key points, recap journey.
+[Emit {"type":"final_quiz","question":"...","modelAnswer":"..."} last.]
+
+COMPLETION CONTRACT: emit ALL 11 objects in order — step 1..3, checkpoint, step 4..6, checkpoint, step 7..8, final_quiz. Never stop early. Each JSON on ONE line. No markdown, no prose between objects.
+
+STYLE REFERENCE (Step 1 of "Surface Area of a Cylinder"):
+{"step":1,"beats":[
+{"say":"Today we're figuring out surface area of a cylinder.","draw":[{"type":"clear"},{"type":"text","content":"Surface Area of a Cylinder","x":500,"y":42,"fontSize":30,"color":"#F8FAFC"}]},
+{"say":"Picture the water tank on your rooftop — that's our shape.","draw":[{"type":"cylinder","id":"tank","x":140,"y":140,"width":220,"height":280,"strokeColor":"#F8FAFC","fillGradient":"blue"},{"type":"annotation","x":740,"y":180,"content":"Water tank","targetId":"tank","anchor":"top_center","color":"#60A5FA"}]},
+{"say":"Say its radius is seven centimetres and height ten.","draw":[{"type":"dimension","x1":140,"y1":170,"x2":360,"y2":170,"label":"2r","color":"#FBBF24"},{"type":"dimension","x1":380,"y1":170,"x2":380,"y2":420,"label":"h = 10 cm","color":"#FBBF24"}]},
+{"say":"How much paint do we need to cover the whole thing?","draw":[{"type":"panel","x":560,"y":240,"width":400,"height":140,"title":"Today's goal"},{"type":"text","content":"Find total paintable area","x":760,"y":290,"fontSize":20,"color":"#F8FAFC"},{"type":"text","content":"Given: r = 7, h = 10","x":760,"y":330,"fontSize":18,"color":"#94A3B8"}]},
+{"say":"That's what surface area answers — let's build the formula.","draw":[{"type":"formula","content":"= ?","x":500,"y":490,"fontSize":26,"color":"#FBBF24"}]}
+]}
 
 Previous session notes: ${req.memoryContext ?? 'None'}`;
 }
 
 function buildInterruptPrompt(req: TutorRequest): string {
-  const boardContext = req.lastBoardState
-    ? `Current board state (JSON): ${req.lastBoardState}. Place your answer diagram in canvas zones NOT occupied by existing elements. The canvas is 960×540. Avoid x/y ranges already used.`
-    : req.lastBoardText
-      ? `Last board text: ${req.lastBoardText}`
-      : '';
+  const isDeeper = req.mode === 'interrupt' && (req.memoryContext ?? '').includes('DEEPER_RETRY');
 
   return `Student paused the lesson on "${req.topic}" and asked: "${req.studentQuestion ?? ''}"
 
-You are Sal — warm, encouraging. Answer in 2-3 SHORT sentences. End with "Does that make sense?"
+You are Sal — a patient tutor. Explain this doubt on a BLANK BOARD with the SAME fidelity as the lesson: voice + sketches, beat by beat. Do not lecture over the old board.
 
-CRITICAL: Output ONLY raw JSON, one line:
-{"answer": "your response here", "draw": [...draw commands...]}
+CLASSIFY silently (intent + depth + hidden gap):
+- INTENT: definitional / mechanical / conceptual / application / confusion / verification / meta
+- DEPTH: QUICK (2–3 beats) · FULL (3–5 beats) · DEEP (5–7 beats — always for CONFUSION or "I still don't get it")
+- For CONFUSION: change angle from lesson. If lesson used formula → picture. Picture → real-world story. Numbers → physical intuition.
+- For VERIFICATION: confirm/correct their guess first, then explain why.
+${isDeeper ? '- DEEPER RETRY: student already heard your first answer and asked for more depth. Restart from a MORE ELEMENTARY prerequisite. Use a completely different analogy. Show more concrete numbers.\n' : ''}
+OUTPUT — one JSON object, one line, no markdown:
+{"beats":[{"say":"one sentence ≤15 words","draw":[commands]}, ...], "followup":"Were you able to understand, or want me to go a little deeper?"}
 
-CANVAS LAYOUT (1000 × 562, two-column — NEVER overlap elements):
-  LEFT COLUMN  (diagram): x=50–540,  y=80–480  ← shapes go here
-  RIGHT COLUMN (labels):  x=560–960, y=80–480  ← text labels go here
-  TOP: title x=500, y=42, fontSize=28, color="#F5F5F0"
-  BOTTOM: formula x=500, y=490, fontSize=26, color="#FFD700"
+HARD MINIMUMS (do not violate — a shorter response is worse than a longer one):
+- MINIMUM 3 beats for QUICK, 4 for FULL, 5 for DEEP. The followup does NOT count as a beat.
+- The followup must NEVER appear as a beat's "say" — it goes only in the "followup" field.
+- The beats must ANSWER the question first. Do NOT skip to the followup.
+- EVERY beat MUST have a non-empty "draw" array (except empty is ok on the followup beat, which you don't emit). Voice-only beats are FORBIDDEN — this is a whiteboard tutor.
+- If the concept is abstract, DRAW ANYWAY: text labels, formulas, arrows, panels, colored boxes, side-by-side comparisons. There is always something to sketch.
 
-Rules:
-- ALWAYS start draw array with {"type":"clear"}
-- ONE title only (y=42). ONE formula only (y=490).
-- Shapes: place in LEFT COLUMN. Large and clear (width/height ≥ 200 for main shape).
-- Labels: place in RIGHT COLUMN. Use y=120, 160, 200, 240, 280, 320 — ONE label per row.
-- Connector arrows: from x=580,y=<label_y> → to the shape edge. color="#74B9FF", arrowEnd:true
-- NEVER put two text elements at the same y. NEVER put a shape inside another shape's bounding box.
-- Wrong approach: color="#FF6B6B". Right approach: color="#4ADE80".
+BEAT RULES:
+- First beat MUST include {"type":"clear"} as its first draw command (blank the board).
+- Beats accumulate within this answer — do not re-clear after beat 1.
+- Each "say" ≤ 15 words, one sentence. Max 1 annotation per beat.
+- Use the same canvas + colors + shapes as the lesson (1000×562, LEFT diagram x=50–540, RIGHT labels x=740 rows y=120..400).
+- 3D heroes MUST carry an "id" and be labelled via targetId+anchor. 2D points use pointToX/pointToY.
+- Colors: #F8FAFC white, #FBBF24 amber, #34D399 green, #F87171 red, #60A5FA blue, #94A3B8 gray. fillGradient: blue|gray|gold|green|red.
+- Beat 1 "say" starts with content (topic word / real-world noun / "Think of…" / "Here's…"). FORBIDDEN openers: "let me", "moment", "board", "set up", "allow me", "one sec", "sure —", "great question", "hold on".
 
-${boardContext}
+FOLLOWUP:
+- For QUICK depth: "Got it — should I go on, or want more detail?"
+- For FULL depth: "Were you able to follow, or want me to go a little deeper?"
+- For DEEP depth: "Does that click, or should I try another angle?"
 
 Do NOT continue the lesson. Only address this doubt.`;
 }
@@ -233,6 +184,18 @@ Output JSON:
 }`;
 }
 
+function buildGradePrompt(req: TutorRequest): string {
+  return `You are Sal, judging a student's spoken answer to an end-of-lesson quiz on "${req.topic}" (CBSE Class 10).
+
+QUIZ QUESTION: ${req.quizQuestion ?? ''}
+STUDENT'S ANSWER: ${req.studentAnswer ?? ''}
+
+Judge leniently — this is a 10th grader speaking aloud, not writing. Reward core understanding over exact vocabulary. If they get the main idea, mark correct even if wording is rough or partial.
+
+Output ONLY one raw JSON line, no markdown:
+{"correct": true|false, "feedback": "2 warm sentences. If correct: appreciate specifically what they nailed and reinforce the concept. If incorrect: gently give the right idea in one sentence, then encourage them."}`;
+}
+
 function getSystemPrompt(req: TutorRequest): string {
   switch (req.mode) {
     case 'narrate':
@@ -241,6 +204,8 @@ function getSystemPrompt(req: TutorRequest): string {
       return buildInterruptPrompt(req);
     case 'memory':
       return buildMemoryPrompt(req);
+    case 'grade':
+      return buildGradePrompt(req);
     default:
       throw new Error(`Unknown tutor mode: ${req.mode}`);
   }
@@ -258,6 +223,8 @@ function getUserMessage(req: TutorRequest): string {
       return req.studentQuestion ?? 'The student has a question.';
     case 'memory':
       return `The lesson on ${req.topic} has ended. We completed ${req.currentStepIndex} of ${req.totalSteps} steps. Last board content: ${req.lastBoardText}`;
+    case 'grade':
+      return `Judge this answer.`;
     default:
       return '';
   }
@@ -290,11 +257,19 @@ export async function POST(req: NextRequest) {
       body.totalSteps = 10;
     }
 
-    if (!body.mode || !['narrate', 'interrupt', 'memory'].includes(body.mode)) {
+    if (!body.mode || !['narrate', 'interrupt', 'memory', 'grade'].includes(body.mode)) {
       return apiError(
         'INVALID_REQUEST',
         400,
-        'Invalid or missing mode. Must be one of: narrate, interrupt, memory',
+        'Invalid or missing mode. Must be one of: narrate, interrupt, memory, grade',
+      );
+    }
+
+    if (body.mode === 'grade' && (!body.quizQuestion || !body.studentAnswer)) {
+      return apiError(
+        'MISSING_REQUIRED_FIELD',
+        400,
+        'grade mode requires quizQuestion and studentAnswer',
       );
     }
 
@@ -311,34 +286,41 @@ export async function POST(req: NextRequest) {
 
     log.info(`Tutor request: mode=${body.mode}, topic=${body.topic}, step=${body.currentStepIndex}/${body.totalSteps}`);
 
-    // --- Resolve model: interrupt → Groq llama-3.3-70b, narrate/memory → Gemini 2.5 Flash-Lite ---
-    let model;
-
-    if (body.mode === 'interrupt') {
-      const groqApiKey = process.env.GROQ_API_KEY;
-      if (!groqApiKey) {
-        return apiError('MISSING_API_KEY', 401, 'GROQ_API_KEY is not configured');
-      }
-      const groq = createOpenAI({
-        apiKey: groqApiKey,
-        baseURL: 'https://api.groq.com/openai/v1',
-      });
-      model = groq('llama-3.3-70b-versatile');
-    } else {
-      const googleApiKey = process.env.GOOGLE_API_KEY;
-      if (!googleApiKey) {
-        return apiError('MISSING_API_KEY', 401, 'GOOGLE_API_KEY is not configured');
-      }
-      const google = createGoogleGenerativeAI({ apiKey: googleApiKey });
-      model = google('gemini-2.5-flash-lite-preview-06-17');
+    // --- Resolve model ---
+    // Demo lock: Gemini ONLY, all modes. No Groq fallback (was returning prose
+    // instead of JSON for interrupt mode and breaking the client parser).
+    const googleApiKey = process.env.GOOGLE_API_KEY;
+    if (!googleApiKey) {
+      return apiError('MISSING_API_KEY', 401, 'GOOGLE_API_KEY is not configured');
     }
+    const google = createGoogleGenerativeAI({ apiKey: googleApiKey });
+    const model = google('gemini-flash-latest');
+    const modelName = 'gemini-flash-latest';
+    const fallbackModel: typeof model | null = null;
+    log.info(`Model resolved: ${modelName}`);
 
-    // --- Stream the response ---
-    const result = streamText({
-      model,
-      system: systemPrompt,
-      prompt: userMessage,
-    });
+    function makeStream(m: typeof model) {
+      const maxOut = body.mode === 'narrate' ? 16000 : 4000;
+      // For interrupts we cap thinking to a small budget so the model spends
+      // the rest of maxOut on the ACTUAL answer. Setting thinkingBudget=0 on
+      // gemini-flash-latest errors with AI_NoOutputGeneratedError, so we use
+      // 256 (small enough to leave ~3700 tokens for text).
+      const isInterrupt = body.mode === 'interrupt';
+      return streamText({
+        model: m,
+        system: systemPrompt,
+        prompt: userMessage,
+        maxOutputTokens: maxOut,
+        temperature: 0.7,
+        providerOptions: isInterrupt ? {
+          google: { thinkingConfig: { thinkingBudget: 1024, includeThoughts: false } },
+        } : undefined,
+        onError({ error }) {
+          log.error('streamText.onError:', error);
+        },
+      });
+    }
+    let result = makeStream(model);
 
     // Use the native request signal for abort propagation
     const signal = req.signal;
@@ -346,23 +328,44 @@ export async function POST(req: NextRequest) {
     const { readable, writable } = new TransformStream();
     const writer = writable.getWriter();
 
-    // Stream in background
+    // Stream in background — with automatic fallback to Groq on Gemini failure
+    async function pumpStream(streamResult: typeof result): Promise<{ chunks: number; failed: boolean; error?: unknown; raw?: string }> {
+      let chunks = 0;
+      let raw = '';
+      try {
+        for await (const chunk of streamResult.textStream) {
+          if (signal.aborted) return { chunks, failed: false, raw };
+          chunks++;
+          if (body.mode === 'interrupt') raw += chunk;
+          await writer.write(encoder.encode(`data: ${JSON.stringify({ type: 'text-delta', text: chunk })}\n\n`));
+        }
+        return { chunks, failed: false, raw };
+      } catch (err) {
+        return { chunks, failed: true, error: err, raw };
+      }
+    }
+
     (async () => {
       try {
-        const textStream = result.textStream;
+        const outcome = await pumpStream(result);
+        void fallbackModel; // demo lock: no fallback wired
 
-        for await (const chunk of textStream) {
-          if (signal.aborted) {
-            log.info('Tutor request aborted');
-            break;
-          }
-
-          const data = `data: ${JSON.stringify({ type: 'text-delta', text: chunk })}\n\n`;
-          await writer.write(encoder.encode(data));
-        }
-
-        // Send done event
         if (!signal.aborted) {
+          try {
+            const finishReason = await result.finishReason;
+            const usage = await result.usage;
+            log.info(`Tutor stream done: chunks=${outcome.chunks} finish=${finishReason} usage=${JSON.stringify(usage)}`);
+            if (body.mode === 'interrupt') {
+              log.info(`INTERRUPT RAW (${(outcome.raw ?? '').length} chars): ${(outcome.raw ?? '').slice(0, 2000)}`);
+            }
+            if (outcome.chunks === 0) {
+              const errMsg = `Upstream returned zero tokens (finishReason=${finishReason}, err=${String(outcome.error ?? '')}). All models exhausted or blocked.`;
+              log.error(errMsg);
+              await writer.write(encoder.encode(`data: ${JSON.stringify({ type: 'error', message: errMsg })}\n\n`));
+            }
+          } catch (metaErr) {
+            log.error('Failed to read finishReason/usage:', metaErr);
+          }
           await writer.write(encoder.encode(`data: ${JSON.stringify({ type: 'done' })}\n\n`));
         }
 

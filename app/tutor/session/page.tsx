@@ -12,6 +12,7 @@ import type { InstructorMessage } from '@/components/tutor/InstructorBar'
 import DoubtSidebar from '@/components/tutor/DoubtSidebar'
 import SessionEndCard from '@/components/tutor/SessionEndCard'
 import ProgressDots from '@/components/tutor/ProgressDots'
+import { consume as consumeNarrationCache } from '@/lib/narration-cache'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -73,9 +74,13 @@ async function* parseSSE(response: Response) {
       if (!line.startsWith('data: ')) continue
       const data = line.slice(6)
       if (data === '[DONE]') return
-      let event: { type: string; text?: string }
+      let event: { type: string; text?: string; message?: string }
       try { event = JSON.parse(data) } catch { continue }
       if (event.type === 'done') return
+      if (event.type === 'error') {
+        // Bubble upstream error out of parseSSE so the caller can show it
+        throw new Error(event.message || 'Upstream error')
+      }
 
       if (event.type === 'text-delta' && event.text) {
         textAccumulator += event.text
@@ -122,8 +127,21 @@ function uid(prefix = 'id') {
 
 interface BBox { x1: number; y1: number; x2: number; y2: number }
 
+// A shape we've committed to the canvas — used for dedup (dropping re-draws).
+interface PlacedShape {
+  kind: string          // "circle" | "rectangle" | "triangle"
+  box: BBox
+}
+
 // All occupied regions in this step (cleared on new step or clear command)
 let _placedBoxes: BBox[] = []
+// Persistent shapes committed this step — for dedup detection
+let _placedShapes: PlacedShape[] = []
+// Persistent lines committed this step — dedup identical/near-identical lines
+let _placedLines: Array<{ x1: number; y1: number; x2: number; y2: number }> = []
+// Shapes the LLM tried to draw this step but were dropped as duplicates.
+// Used to remap dependent lines/dots/labels back onto the real primary shape.
+let _droppedShapes: PlacedShape[] = []
 
 function bboxesOverlap(a: BBox, b: BBox, padding = 8): boolean {
   return (
@@ -165,13 +183,13 @@ function placeText(d: any): any {
 
   for (const cy of candidateYs) {
     const box: BBox = {
-      x1: requestedX - estW / 2,
-      y1: cy - estH,
-      x2: requestedX + estW / 2,
-      y2: cy + 4,
+      x1: requestedX - estW / 2 - 6,
+      y1: cy - estH - 4,
+      x2: requestedX + estW / 2 + 6,
+      y2: cy + 8,
     }
     if (cy < 10 || cy > CANVAS_H - 10) continue
-    if (isClear(box)) {
+    if (isClear(box, 12)) {   // stricter padding — no near-touching text
       register(box)
       return { ...d, x: requestedX, y: cy }
     }
@@ -190,24 +208,149 @@ function placeText(d: any): any {
   return { ...d, x: requestedX, y: bestY }
 }
 
+// Remap a point that lives inside (or near) a dropped phantom shape onto
+// the equivalent position on the real shape of the same kind. This is what
+// makes "the LLM re-drew the circle and put the tangent on the second one"
+// still look right — we translate the tangent onto the first (real) circle.
+//
+// Strategy: if (px, py) lies within an expanded bbox of a dropped shape,
+// compute its relative offset within that shape and re-apply the offset to
+// the real shape's bbox of the same kind. Falls back to the input point.
+function remapPoint(px: number, py: number): { x: number; y: number } {
+  if (_droppedShapes.length === 0) return { x: px, y: py }
+
+  for (const dropped of _droppedShapes) {
+    const pad = 30 // small halo so points *near* the phantom edge are caught
+    const inside =
+      px >= dropped.box.x1 - pad &&
+      px <= dropped.box.x2 + pad &&
+      py >= dropped.box.y1 - pad &&
+      py <= dropped.box.y2 + pad
+    if (!inside) continue
+
+    // Find the real shape of same kind — prefer the largest (the primary)
+    const candidates = _placedShapes.filter(s => s.kind === dropped.kind)
+    if (candidates.length === 0) continue
+    const real = candidates.reduce((best, cur) => {
+      const bestArea = (best.box.x2 - best.box.x1) * (best.box.y2 - best.box.y1)
+      const curArea = (cur.box.x2 - cur.box.x1) * (cur.box.y2 - cur.box.y1)
+      return curArea > bestArea ? cur : best
+    })
+
+    // Relative position (0..1) within the dropped bbox
+    const dw = dropped.box.x2 - dropped.box.x1
+    const dh = dropped.box.y2 - dropped.box.y1
+    if (dw === 0 || dh === 0) continue
+    const rx = (px - dropped.box.x1) / dw
+    const ry = (py - dropped.box.y1) / dh
+
+    // Apply that relative position to the real bbox
+    const rw = real.box.x2 - real.box.x1
+    const rh = real.box.y2 - real.box.y1
+    return {
+      x: real.box.x1 + rx * rw,
+      y: real.box.y1 + ry * rh,
+    }
+  }
+
+  return { x: px, y: py }
+}
+
+// Bounding-box intersection-over-union — used for dedup similarity check.
+function bboxIoU(a: BBox, b: BBox): number {
+  const ix1 = Math.max(a.x1, b.x1)
+  const iy1 = Math.max(a.y1, b.y1)
+  const ix2 = Math.min(a.x2, b.x2)
+  const iy2 = Math.min(a.y2, b.y2)
+  const iw = Math.max(0, ix2 - ix1)
+  const ih = Math.max(0, iy2 - iy1)
+  const inter = iw * ih
+  if (inter === 0) return 0
+  const areaA = (a.x2 - a.x1) * (a.y2 - a.y1)
+  const areaB = (b.x2 - b.x1) * (b.y2 - b.y1)
+  return inter / (areaA + areaB - inter)
+}
+
+// Special sentinel — normalizer drops nulls before rendering.
+const DEDUP_DROP = null
+
 function placeShape(d: any): any {
   const w: number = d.width ?? 80
   const h: number = d.height ?? 80
   const requestedX: number = d.x ?? (CANVAS_W / 2 - w / 2)
   const requestedY: number = d.y ?? (CANVAS_H / 2 - h / 2)
+  const kind: string = d.shape ?? 'rectangle'
 
   const box: BBox = { x1: requestedX, y1: requestedY, x2: requestedX + w, y2: requestedY + h }
 
+  // Marker dots (≤40px) can legitimately appear multiple times in a step
+  // (multiple tangent points, vertex highlights, etc.) — dedup only by IoU.
+  const isMarkerNow = w <= 40 && h <= 40
+
+  // DEDUP for PRIMARY shapes (bigger than 40px):
+  // A step almost always has exactly ONE primary shape of each kind.
+  // If we've already drawn a large circle/rectangle/triangle this step, a
+  // second one of the same kind is the LLM re-drawing — DROP it, always.
+  // Rationale: a teacher draws the circle once, then uses lines/dots/labels
+  // to teach about it. Never re-draws the base shape.
+  if (!isMarkerNow) {
+    for (const p of _placedShapes) {
+      if (p.kind !== kind) continue
+      const pw = p.box.x2 - p.box.x1
+      const ph = p.box.y2 - p.box.y1
+      const primary = pw > 40 && ph > 40
+      if (primary) {
+        // Remember the phantom position so subsequent commands in this beat
+        // that reference it (lines, dots, labels aimed at the "second circle")
+        // can be remapped onto the real one.
+        _droppedShapes.push({ kind, box })
+        return DEDUP_DROP
+      }
+    }
+  } else {
+    for (const p of _placedShapes) {
+      if (p.kind !== kind) continue
+      if (bboxIoU(box, p.box) >= 0.5) return DEDUP_DROP
+    }
+  }
+
+  // NEVER relocate marker dots (small shapes ≤ 40px). They exist to point at
+  // a specific spot on the diagram — moving them 160px away is worse than
+  // dropping them or leaving them exactly where the LLM asked.
+  const isMarker = w <= 40 && h <= 40
+
+  // NEVER relocate shapes placed inside the left diagram column — coordinates
+  // there are computed relative to other diagram elements, so nudging breaks
+  // the spatial relationship (e.g. "tangent point on circle edge").
+  const inLeftDiagramZone = requestedX + w / 2 < 560
+
+  if (isMarker || inLeftDiagramZone) {
+    // Remap marker position if it was placed relative to a dropped phantom shape
+    let finalX = requestedX
+    let finalY = requestedY
+    if (isMarker) {
+      const centerX = requestedX + w / 2
+      const centerY = requestedY + h / 2
+      const remapped = remapPoint(centerX, centerY)
+      finalX = remapped.x - w / 2
+      finalY = remapped.y - h / 2
+    }
+    const finalBox: BBox = { x1: finalX, y1: finalY, x2: finalX + w, y2: finalY + h }
+    register(finalBox)
+    _placedShapes.push({ kind, box: finalBox })
+    return { ...d, x: finalX, y: finalY }
+  }
+
   if (isClear(box, 12)) {
     register(box)
+    _placedShapes.push({ kind, box })
     return d
   }
 
-  // Try offsets: right, left, down, up, diagonals
+  // Right-column decorative shapes only — allow offset nudging.
   const offsets = [
     [w + 20, 0], [-(w + 20), 0], [0, h + 20], [0, -(h + 20)],
     [w + 20, h + 20], [-(w + 20), h + 20], [w + 20, -(h + 20)],
-    [160, 0], [-160, 0], [0, 160], [0, -160],
   ]
 
   for (const [dx, dy] of offsets) {
@@ -217,29 +360,50 @@ function placeShape(d: any): any {
     const nb: BBox = { x1: nx, y1: ny, x2: nx + w, y2: ny + h }
     if (isClear(nb, 12)) {
       register(nb)
+      _placedShapes.push({ kind, box: nb })
       return { ...d, x: nx, y: ny }
     }
   }
 
-  // Give up nudging — register at original and draw anyway (avoids infinite loop)
   register(box)
+  _placedShapes.push({ kind, box })
   return d
 }
 
+// Line dedup — treat two lines as duplicates when their endpoints (in either
+// order) are within 10px. Prevents "draw the tangent line" repeating each beat.
+function linesSimilar(a: {x1:number;y1:number;x2:number;y2:number}, b: {x1:number;y1:number;x2:number;y2:number}, tol = 10): boolean {
+  const near = (p: number, q: number) => Math.abs(p - q) <= tol
+  const aFwd = near(a.x1, b.x1) && near(a.y1, b.y1) && near(a.x2, b.x2) && near(a.y2, b.y2)
+  const aRev = near(a.x1, b.x2) && near(a.y1, b.y2) && near(a.x2, b.x1) && near(a.y2, b.y1)
+  return aFwd || aRev
+}
+
 function placeLine(d: any): any {
-  // Lines mostly connect two points contextually — just register their bounding box
-  // and do minimal collision nudge (lines are thin, less likely to visually clash)
-  const x1 = d.x ?? 0; const y1 = d.y ?? 0
-  const x2 = d.endX ?? x1; const y2 = d.endY ?? y1
+  const rawX1 = d.x ?? 0; const rawY1 = d.y ?? 0
+  const rawX2 = d.endX ?? rawX1; const rawY2 = d.endY ?? rawY1
+
+  // Remap each endpoint if it was aimed at a phantom (dropped) shape.
+  // Only remap the diagram-side endpoint (x < 560); label anchors on the
+  // right column (x >= 560) stay where they are.
+  const p1 = rawX1 < 560 ? remapPoint(rawX1, rawY1) : { x: rawX1, y: rawY1 }
+  const p2 = rawX2 < 560 ? remapPoint(rawX2, rawY2) : { x: rawX2, y: rawY2 }
+  const x1 = p1.x, y1 = p1.y, x2 = p2.x, y2 = p2.y
+
+  const line = { x1, y1, x2, y2 }
+  for (const p of _placedLines) {
+    if (linesSimilar(line, p)) return DEDUP_DROP
+  }
+
   const box: BBox = {
     x1: Math.min(x1, x2) - 4,
     y1: Math.min(y1, y2) - 4,
     x2: Math.max(x1, x2) + 4,
     y2: Math.max(y1, y2) + 4,
   }
-  // Don't move lines — they're positional (connecting shapes). Just register.
   register(box)
-  return d
+  _placedLines.push(line)
+  return { ...d, x: x1, y: y1, endX: x2, endY: y2 }
 }
 
 // ---------------------------------------------------------------------------
@@ -249,44 +413,134 @@ function placeLine(d: any): any {
 function normalizeDrawCommands(rawArray: any[], isFirstBeatOfStep: boolean): any[] {
   if (!Array.isArray(rawArray)) return []
 
-  // New step = fresh canvas = clear the spatial registry
-  if (isFirstBeatOfStep) _placedBoxes = []
+  // New step = fresh canvas = clear the spatial registry + dedup registries
+  if (isFirstBeatOfStep) {
+    _placedBoxes = []
+    _placedShapes = []
+    _placedLines = []
+  }
+  // Phantom (dropped) shapes are per-beat context — the LLM's spatial
+  // planning within ONE beat may reference a phantom, but doesn't carry over.
+  _droppedShapes = []
 
   const result: any[] = []
 
   for (const d of rawArray) {
     if (d.type === 'clear') {
       _placedBoxes = []
+      _placedShapes = []
+      _placedLines = []
+      _droppedShapes = []
       result.push(d)
       continue
     }
 
+    let out: any
     if (d.type === 'shape') {
-      result.push(placeShape(d))
+      out = placeShape(d)
     } else if (d.type === 'line') {
-      result.push(placeLine(d))
+      out = placeLine(d)
     } else if (d.type === 'text' || d.type === 'formula') {
-      result.push(placeText(d))
+      out = placeText(d)
+    } else if (
+      d.type === 'cylinder' || d.type === 'cone' ||
+      d.type === 'sphere'   || d.type === 'cuboid' ||
+      d.type === 'panel'    || d.type === 'annotation' ||
+      d.type === 'dimension' ||
+      d.type === 'unfold_cylinder' || d.type === 'unfold_cone' || d.type === 'unfold_cuboid'
+    ) {
+      registerOccupancy(d)
+      out = d
     } else {
-      result.push(d)
+      out = d
     }
+    // Dedup drops (null) are skipped — LLM was re-drawing existing element.
+    if (out !== null && out !== undefined) result.push(out)
   }
   return result
+}
+
+// Reserve screen area for non-2D-shape draw commands so subsequent text
+// placement can detect the collision and relocate. Called for cylinder,
+// cone, sphere, cuboid, panel, annotation, dimension, unfold_*.
+function registerOccupancy(d: any) {
+  const x = d.x ?? 0
+  const y = d.y ?? 0
+  const w = d.width ?? 200
+  const h = d.height ?? 200
+
+  switch (d.type) {
+    case 'cylinder':
+    case 'cone':
+    case 'cuboid':
+      register({ x1: x, y1: y, x2: x + w + (d.depth ?? 0) * 0.7, y2: y + h })
+      break
+    case 'sphere': {
+      const r = d.radius ?? Math.min(w, h) / 2
+      register({ x1: x, y1: y, x2: x + r * 2, y2: y + r * 2 })
+      break
+    }
+    case 'panel':
+      register({ x1: x, y1: y, x2: x + w, y2: y + h })
+      break
+    case 'annotation': {
+      // Label area — reserve enough vertical space that subsequent text
+      // placement doesn't stack on top. Real annotation labels render at
+      // ~18px font with ~1.3 line-height, so ~28px tall visible.
+      const labelW = Math.min(((d.content ?? '').length * 18 * 0.6), 300)
+      register({ x1: x - labelW / 2 - 8, y1: y - 22, x2: x + labelW / 2 + 8, y2: y + 14 })
+      break
+    }
+    case 'dimension': {
+      const x1 = d.x1 ?? x
+      const y1 = d.y1 ?? y
+      const x2 = d.x2 ?? d.endX ?? x
+      const y2 = d.y2 ?? d.endY ?? y
+      register({
+        x1: Math.min(x1, x2) - 4,
+        y1: Math.min(y1, y2) - 12,
+        x2: Math.max(x1, x2) + 4,
+        y2: Math.max(y1, y2) + 12,
+      })
+      break
+    }
+    case 'unfold_cylinder':
+    case 'unfold_cone':
+    case 'unfold_cuboid': {
+      // The whole unfold animation eats source AND target zone. Reserve both.
+      const tx = d.targetX ?? (x + w + 60)
+      const ty = d.targetY ?? y
+      // source
+      register({ x1: x, y1: y, x2: x + w, y2: y + h })
+      // target zone (rough — the peel + labels span ~380 × 320)
+      register({ x1: tx - 20, y1: ty - 20, x2: tx + 400, y2: ty + 340 })
+      break
+    }
+  }
 }
 
 function toDrawCommands(drawArray: any[], stepId: string, isFirstBeat = false): DrawCommand[] {
   if (!Array.isArray(drawArray)) return []
   const normalized = normalizeDrawCommands(drawArray, isFirstBeat)
   return normalized.map((d: any, i: number) => ({
-    id: `${stepId}_draw_${i}`,
+    // Preserve LLM-declared id (namespaced by stepId to avoid cross-step collisions)
+    // so annotations can resolve targetId → hero geometry. Fall back to positional id.
+    id: d.id ? `${stepId}_${d.id}` : `${stepId}_draw_${i}`,
     type: d.type ?? 'text',
     content: d.content,
     x: d.x ?? 0, y: d.y ?? 0,
     fontSize: d.fontSize, color: d.color,
     shape: d.shape, width: d.width, height: d.height,
     fillColor: d.fillColor, strokeColor: d.strokeColor,
+    fillGradient: d.fillGradient,
     endX: d.endX, endY: d.endY, lineWidth: d.lineWidth,
-    arrowEnd: d.arrowEnd, targetId: d.targetId,
+    arrowEnd: d.arrowEnd,
+    targetId: d.targetId ? `${stepId}_${d.targetId}` : undefined,
+    depth: d.depth, radius: d.radius,
+    pointToX: d.pointToX, pointToY: d.pointToY, anchor: d.anchor,
+    x1: d.x1, y1: d.y1, x2: d.x2, y2: d.y2, label: d.label,
+    title: d.title,
+    targetX: d.targetX, targetY: d.targetY,
   }))
 }
 
@@ -326,8 +580,28 @@ async function speakWithServerTTS(
       onEnd()
       resolve()
     }
+    if (signal?.aborted) { onEnd(); resolve(); return }
+
+    // Hard-cancel any currently-playing TTS BEFORE we start speaking this text.
+    // Resolve any prior pending speak promises so their awaits unblock —
+    // otherwise an un-awaited filler leaks a promise that stays pending forever.
+    // Do this BEFORE registering our own resolver so we don't cancel ourselves.
+    const priorResolvers = new Set(_ttsCancelResolvers)
+    _ttsCancelResolvers.clear()
+    if (_ttsAudio) {
+      try { _ttsAudio.pause() } catch { /* ignore */ }
+      try { _ttsAudio.src = '' } catch { /* ignore */ }
+      _ttsAudio = null
+    }
+    if (_activeTTSController) {
+      try { _activeTTSController.abort() } catch { /* ignore */ }
+      _activeTTSController = null
+    }
+    for (const r of priorResolvers) { try { r() } catch { /* ignore */ } }
     _ttsCancelResolvers.add(wrappedResolve)
-    if (signal?.aborted) { wrappedResolve(); return }
+    if (typeof window !== 'undefined' && window.speechSynthesis) {
+      try { window.speechSynthesis.cancel() } catch { /* ignore */ }
+    }
 
     try {
       const controller = new AbortController()
@@ -345,8 +619,10 @@ async function speakWithServerTTS(
       if (!res.ok) throw new Error(`TTS ${res.status}`)
       if (!res.body) throw new Error('No body')
 
+      // Sarvam TTS returns a complete WAV file (not chunked MP3), so MediaSource
+      // streaming doesn't apply — always use the buffered blob path below.
       const mimeType = 'audio/mpeg'
-      if (typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported(mimeType)) {
+      if (false && typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported(mimeType)) {
         const ms = new MediaSource()
         const url = URL.createObjectURL(ms)
         const audio = new Audio(url)
@@ -417,7 +693,26 @@ async function speakWithServerTTS(
       audio.onplay = onStart
       audio.onended = () => { URL.revokeObjectURL(url); _ttsAudio = null; wrappedResolve() }
       audio.onerror = () => { URL.revokeObjectURL(url); _ttsAudio = null; wrappedResolve() }
-      if (!signal?.aborted) await audio.play().catch(() => wrappedResolve())
+      if (!signal?.aborted) {
+        try {
+          await audio.play()
+        } catch (err: any) {
+          if (err?.name === 'NotAllowedError') {
+            console.warn('TTS blocked by autoplay policy — waiting for gesture', text.slice(0, 40))
+            // Wait for next user gesture, then retry once
+            const retry = async () => {
+              document.removeEventListener('pointerdown', retry)
+              document.removeEventListener('keydown', retry)
+              try { await audio.play() } catch { wrappedResolve() }
+            }
+            document.addEventListener('pointerdown', retry, { once: true })
+            document.addEventListener('keydown', retry, { once: true })
+          } else {
+            console.warn('TTS play failed:', err?.message)
+            wrappedResolve()
+          }
+        }
+      }
 
     } catch (err: any) {
       if (err?.name === 'AbortError') { wrappedResolve(); return }
@@ -475,17 +770,22 @@ function ActiveSession() {
   const micTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
-  const handleInterruptRef = useRef<(q: string) => Promise<void>>(() => Promise.resolve())
+  const handleInterruptRef = useRef<(q: string, deeper?: boolean) => Promise<void>>(() => Promise.resolve())
+  const handleResumeRef = useRef<() => void>(() => {})
   const speechRecognitionRef = useRef<any>(null)
-  const usingSpeechAPIRef = useRef<boolean>(
-    typeof window !== 'undefined' &&
-    !!(window as any).SpeechRecognition || !!(window as any).webkitSpeechRecognition
-  )
+  const usingSpeechAPIRef = useRef<boolean>(false)
+  // Snapshot of drawCommands captured right before a doubt clears the board.
+  // Restored when the student confirms understanding so the lesson resumes on the same visual context.
+  const preDoubtBoardRef = useRef<DrawCommand[] | null>(null)
+  const activeDoubtTokenRef = useRef<number>(0)
+  // Mirror of drawCommands so the doubt flow can snapshot synchronously
+  const drawCommandsRef = useRef<DrawCommand[]>([])
 
   useEffect(() => { stepRecordsRef.current = stepRecords }, [stepRecords])
   useEffect(() => { currentStepIndexRef.current = currentStepIndex }, [currentStepIndex])
   useEffect(() => { mutedRef.current = status === 'muted' }, [status])
   useEffect(() => { totalExpectedStepsRef.current = totalExpectedSteps }, [totalExpectedSteps])
+  useEffect(() => { drawCommandsRef.current = drawCommands }, [drawCommands])
 
   // ---- TTS helper -----------------------------------------------------------
   const speakAndWait = useCallback((text: string): Promise<void> => {
@@ -510,9 +810,89 @@ function ActiveSession() {
     return new Promise((resolve) => { resumeResolverRef.current = resolve })
   }, [])
 
+  // ---- Confirmation listener (after a doubt is answered) -------------------
+  // Short listen window that classifies the student's reply into:
+  //   understood → speak "back to where we were" and resume the lesson
+  //   deeper     → re-fire the doubt with a DEEPER_RETRY hint (fresh blank board)
+  //   other      → treated as a new follow-up doubt
+  // If no speech / mic denied → fall back to the "Tap ▶ to continue" button.
+  const startConfirmationListener = useCallback((originalQuestion: string) => {
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
+    if (!SR) {
+      // No browser STT — just leave the "waiting for continue" prompt visible
+      setLiveTranscript('Tap ▶ to continue, or ask another doubt.')
+      return
+    }
+    const rec = new SR()
+    rec.lang = 'en-IN'
+    rec.interimResults = false
+    rec.continuous = false
+    rec.maxAlternatives = 1
+    speechRecognitionRef.current = rec
+    setIsRecording(true)
+    setLiveTranscript('🎙 Listening...')
+
+    const UNDERSTOOD_RE = /\b(understood|got it|yes|yep|yeah|clear|makes sense|i see|okay got|ok got|understood it|understand|proceed|continue|resume|next|go on|carry on|move on)\b/i
+    const DEEPER_RE = /\b(deeper|more detail|more depth|explain more|dont get|didn'?t get|still confused|not clear|repeat|another way|explain again|once more|try again)\b/i
+
+    let finalText = ''
+    rec.onresult = (event: any) => {
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        if (event.results[i].isFinal) finalText += event.results[i][0].transcript
+      }
+    }
+    rec.onend = async () => {
+      speechRecognitionRef.current = null
+      setIsRecording(false)
+      const reply = finalText.trim()
+      setLiveTranscript('')
+      if (!reply) {
+        setLiveTranscript('Tap ▶ to continue, or ask another doubt.')
+        return
+      }
+      if (DEEPER_RE.test(reply)) {
+        await handleInterruptRef.current(originalQuestion, true) // deeper retry
+        return
+      }
+      if (UNDERSTOOD_RE.test(reply)) {
+        if (!mutedRef.current) await speakAndWait('Okay — back to where we were.')
+        if (preDoubtBoardRef.current) {
+          setDrawCommands(preDoubtBoardRef.current)
+          preDoubtBoardRef.current = null
+        }
+        handleResumeRef.current()
+        return
+      }
+      // Anything else — treat as a fresh doubt
+      await handleInterruptRef.current(reply)
+    }
+    rec.onerror = () => {
+      speechRecognitionRef.current = null
+      setIsRecording(false)
+      setLiveTranscript('Tap ▶ to continue, or ask another doubt.')
+    }
+
+    try { rec.start() } catch { setIsRecording(false); return }
+    // 8s confirmation window — long enough to answer, short enough to not linger
+    micTimeoutRef.current = setTimeout(() => {
+      try { rec.stop() } catch { /* already stopped */ }
+    }, 8000)
+  }, [speakAndWait])
+
   // ---- Interrupt / Doubt flow -----------------------------------------------
-  const handleInterrupt = useCallback(async (studentQuestion: string) => {
+  // Full doubt flow: blank board → beats-based explanation (voice + sketches, same
+  // fidelity as the lesson) → followup question → listen for "understood"/"deeper"
+  // → resume with the pre-doubt board restored, OR re-explain more deeply on a
+  // fresh blank board.
+  //
+  // `deeperRetry` is true when the student asked for "more depth" — we route a
+  // DEEPER_RETRY hint to the LLM so it restarts from a more elementary prerequisite.
+  const handleInterrupt = useCallback(async (studentQuestion: string, deeperRetry = false) => {
     cancelCurrentTTS()
+    // Bump the token — any prior in-flight doubt flow will see its stale token
+    // at the next checkpoint and bail out instead of racing with this new flow.
+    const myToken = ++activeDoubtTokenRef.current
+    const isStale = () => activeDoubtTokenRef.current !== myToken
     pausedRef.current = true
     setIsPaused(true)
     setStatus('thinking')
@@ -526,22 +906,125 @@ function ActiveSession() {
 
     setIsStreaming(true)
 
+    // Snapshot the pre-doubt board on the FIRST doubt only. A deeper-retry keeps
+    // whatever snapshot the original doubt took (so "understood" still restores
+    // the original lesson board, not the previous doubt sketch).
+    if (!deeperRetry) {
+      preDoubtBoardRef.current = [...drawCommandsRef.current]
+    }
+    // Blank the canvas immediately — the doubt gets its own clean board
+    setDrawCommands([])
+    setActiveHighlightId(null)
+
+    // ---- Demo scripted answers ------------------------------------------------
+    // For the live demo we intercept specific questions and answer them from a
+    // hand-authored script instead of calling the LLM. This guarantees the exact
+    // wording + sketches Priyansh wants on stage, and removes the 3–8s Gemini
+    // wait entirely. Match is loose (substring, case-insensitive) so paraphrases
+    // still trigger.
+    const q = studentQuestion.toLowerCase()
+    const isTwoCirclesQ =
+      /\btwo\s+circles?\b/.test(q) ||
+      /\b2\s+circles?\b/.test(q) ||
+      (/\bwhy\b/.test(q) && /\bcircle/.test(q))
+
+    if (isTwoCirclesQ) {
+      const aiMsgId = uid('msg')
+      setInstructorMessages(prev => [...prev, { id: aiMsgId, role: 'instructor', text: '', timestamp: Date.now() }])
+      setDoubtMessages(prev => [...prev, { id: aiMsgId, role: 'ai', text: '', isDoubt: true }])
+
+      const scripted: Array<{ say: string; draw: any[] }> = [
+        {
+          say: 'Great question — the two circles are the two flat ends of the cylinder.',
+          draw: [
+            { type: 'ellipse', cx: 320, cy: 140, rx: 110, ry: 34, color: '#60A5FA', fillGradient: 'blue', id: 'top_cap' },
+            { type: 'ellipse', cx: 320, cy: 380, rx: 110, ry: 34, color: '#60A5FA', fillGradient: 'blue', id: 'bot_cap' },
+          ],
+        },
+        {
+          say: 'One circle is the top head, and the other is the bottom head of the cylinder.',
+          draw: [
+            { type: 'text', text: 'Top head', x: 460, y: 140, color: '#FBBF24', fontSize: 22 },
+            { type: 'text', text: 'Bottom head', x: 460, y: 380, color: '#FBBF24', fontSize: 22 },
+          ],
+        },
+        {
+          say: 'Both heads are identical circles with the same radius r.',
+          draw: [
+            { type: 'line', x1: 320, y1: 140, x2: 430, y2: 140, color: '#FBBF24', strokeWidth: 3 },
+            { type: 'text', text: 'r', x: 370, y: 125, color: '#FBBF24', fontSize: 22 },
+            { type: 'line', x1: 320, y1: 380, x2: 430, y2: 380, color: '#FBBF24', strokeWidth: 3 },
+            { type: 'text', text: 'r', x: 370, y: 400, color: '#FBBF24', fontSize: 22 },
+          ],
+        },
+        {
+          say: 'That is why the total surface area needs two circles — one for each head.',
+          draw: [
+            { type: 'text', text: 'Total Surface Area', x: 660, y: 150, color: '#F8FAFC', fontSize: 26, fontWeight: 'bold' },
+            { type: 'text', text: '= 2πr² + 2πrh', x: 660, y: 210, color: '#FBBF24', fontSize: 28 },
+            { type: 'text', text: '↑ two circles', x: 660, y: 260, color: '#34D399', fontSize: 20 },
+          ],
+        },
+      ]
+
+      const followup = 'Does that make sense, or want me to go a little deeper?'
+      const doubtId = uid('doubt')
+      let spokenSoFar = ''
+      setIsStreaming(false)
+
+      for (let i = 0; i < scripted.length; i++) {
+        if (isStale()) return
+        const beat = scripted[i]
+        const beatCmds = toDrawCommands(beat.draw, `${doubtId}_b${i}`, i === 0)
+        const drawable = beatCmds.filter(c => c.type !== 'clear')
+        if (drawable.length > 0) {
+          if (i === 0) setDrawCommands(drawable)
+          else setDrawCommands(prev => [...prev, ...drawable])
+        }
+        spokenSoFar = spokenSoFar ? `${spokenSoFar} ${beat.say}` : beat.say
+        setInstructorMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: spokenSoFar } : m))
+        setDoubtMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: spokenSoFar } : m))
+        setLiveTranscript(beat.say)
+        if (!mutedRef.current) await speakAndWait(beat.say)
+        if (isStale()) return
+        setLiveTranscript('')
+        if (i < scripted.length - 1) await new Promise(r => setTimeout(r, 150))
+      }
+
+      if (!mutedRef.current) {
+        setLiveTranscript(followup)
+        await speakAndWait(followup)
+      }
+      if (isStale()) return
+      setLiveTranscript('')
+      setStatus('paused')
+      setWaitingForContinue(true)
+      startConfirmationListener(studentQuestion)
+      return
+    }
+    // ---- End scripted answers -------------------------------------------------
+
+    // Filler line covers Gemini's 3–8s think-time so the student isn't staring
+    // at a blank board in silence. Non-blocking: fires in parallel with the
+    // fetch, and beat 1's speakAndWait hard-cancels it the instant the real
+    // answer starts speaking. If the answer arrives fast, filler is truncated;
+    // if slow, filler covers the wait.
+    const FILLERS = deeperRetry
+      ? [
+          'Sure — let me try that again from a different angle.',
+          'Okay, let me break it down a bit more.',
+          'Got it — let me explain that one more time.',
+        ]
+      : [
+          'Sure — let me think about that for a moment.',
+          'Good question. Let me draw this out.',
+          'Okay, let me answer that.',
+        ]
+    const filler = FILLERS[Math.floor(Math.random() * FILLERS.length)]
+    if (!mutedRef.current && !isStale()) { speakAndWait(filler).catch(() => {}) }
+
     try {
-      // Serialize last board state as coordinate JSON for spatial context
       const lastStep = stepRecordsRef.current.at(-1)
-      const lastBoardState = lastStep
-        ? JSON.stringify(
-            lastStep.drawCommands
-              .filter(c => c.type !== 'clear')
-              .map(c => ({
-                type: c.type,
-                x: c.x, y: c.y,
-                ...(c.width != null ? { width: c.width } : {}),
-                ...(c.height != null ? { height: c.height } : {}),
-                ...(c.content != null ? { content: c.content } : {}),
-              }))
-          )
-        : ''
       const lastBoardText = lastStep?.drawCommands
         .filter(c => c.type === 'text' || c.type === 'formula')
         .map(c => c.content).join('; ') ?? ''
@@ -554,80 +1037,120 @@ function ActiveSession() {
           currentStepIndex: currentStepIndexRef.current,
           totalSteps: totalExpectedStepsRef.current || 10,
           lastBoardText,
-          lastBoardState,
+          // The DEEPER_RETRY sentinel in memoryContext is what the server prompt
+          // keys on to escalate the explanation.
+          memoryContext: deeperRetry ? 'DEEPER_RETRY' : undefined,
         }),
       })
-
       if (!response.ok) throw new Error('Interrupt fetch failed')
+      if (isStale()) return
 
-      let fullResponse = ''
+      // Doubt responses are a single JSON object (small enough to buffer).
+      // Concatenate all SSE text-delta chunks then parse once.
+      let raw = ''
+      for await (const chunk of parseSSE(response)) {
+        if (isStale()) return
+        const t: string = chunk.text || chunk.speech || chunk.answer || ''
+        if (t) raw += t
+      }
+      if (isStale()) return
+      setIsStreaming(false)
+
+      // Extract the outermost JSON object (LLMs occasionally wrap with prose).
+      // If parsing fails, treat the whole raw string as a single spoken answer
+      // rather than crashing — the doubt still gets answered, just without sketches.
+      let parsed: { beats?: Array<{say: string, draw: any[]}>, followup?: string, answer?: string, draw?: any[] } = {}
+      const jsonStart = raw.indexOf('{')
+      const jsonEnd = raw.lastIndexOf('}')
+      if (jsonStart >= 0 && jsonEnd > jsonStart) {
+        try { parsed = JSON.parse(raw.slice(jsonStart, jsonEnd + 1)) }
+        catch { parsed = { answer: raw.trim() } }
+      } else {
+        parsed = { answer: raw.trim() }
+      }
+
+      // Normalize to beats — legacy flat answer becomes a single beat
+      const rawBeats: Array<{say: string, draw: any[]}> = Array.isArray(parsed.beats) && parsed.beats.length > 0
+        ? parsed.beats
+        : [{ say: parsed.answer || '', draw: parsed.draw || [] }]
+      // Guard against Gemini leaking the followup into a beat's "say". Only drop
+      // a beat if it's basically JUST the followup (short + matches). We used to
+      // filter too aggressively — dropping legitimate answer beats that happened
+      // to contain "understand", which triggered "lost my train of thought."
+      const FOLLOWUP_ONLY_RE = /^(so\s*[—-]\s*)?(want me to go (a little )?deeper|does that click|were you able to (follow|understand))[?.!]*$/i
+      const beats = rawBeats.filter(b => {
+        const s = (b.say || '').trim()
+        return s.length > 0 && !FOLLOWUP_ONLY_RE.test(s)
+      })
+      const followup = parsed.followup || 'Were you able to follow, or want me to go a little deeper?'
+
+      // Register the AI message once, append beat text to it for the transcript
       const aiMsgId = uid('msg')
       setInstructorMessages(prev => [...prev, { id: aiMsgId, role: 'instructor', text: '', timestamp: Date.now() }])
       setDoubtMessages(prev => [...prev, { id: aiMsgId, role: 'ai', text: '', isDoubt: true }])
+      let spokenSoFar = ''
+      let spokenBeats = 0
 
-      // Optimistic TTS: queue sentences as they arrive, chain audio playback
-      let spokenUpTo = 0 // index into fullResponse up to which TTS has been queued
-      let ttsChain: Promise<void> = Promise.resolve()
-      const sentencePattern = /[.?!](?:\s|$)/
+      // Play the beats using the same draw-then-speak rhythm as the narration loop
+      const doubtId = uid('doubt')
+      const DOUBT_FILLER_RE = /\b(set up the board|start the board|give me a moment|allow me a moment|just a moment|hold on|one second|let me draw|let me begin|let me set|great question|good question)\b/i
+      for (let i = 0; i < beats.length; i++) {
+        if (isStale()) return
+        const beat = beats[i]
+        const isFirst = i === 0
+        const beatCmds = toDrawCommands(beat.draw || [], `${doubtId}_b${i}`, isFirst)
+        const drawable = beatCmds.filter(c => c.type !== 'clear')
 
-      const queueNewSentences = (text: string) => {
-        const remaining = text.slice(spokenUpTo)
-        const match = sentencePattern.exec(remaining)
-        if (!match) return
-        // There's at least one complete sentence
-        const sentenceEnd = spokenUpTo + match.index + match[0].length
-        const sentence = text.slice(spokenUpTo, sentenceEnd).trim()
-        spokenUpTo = sentenceEnd
-        if (sentence) {
-          ttsChain = ttsChain.then(() => speakAndWait(sentence))
-          setStatus('paused') // show speaking state
+        if (drawable.length > 0) {
+          if (isFirst) setDrawCommands(drawable)          // first beat resets the (already-blank) board
+          else setDrawCommands(prev => [...prev, ...drawable])
         }
-        // Recurse — there may be more complete sentences
-        queueNewSentences(text)
-      }
 
-      for await (const chunk of parseSSE(response)) {
-        if (chunk.answer) {
-          fullResponse = chunk.answer
-          if (Array.isArray(chunk.draw) && chunk.draw.length > 0) {
-            const cmds = toDrawCommands(chunk.draw, uid('doubt'), true)
-            const hasClear = cmds.some(c => c.type === 'clear')
-            const drawable = cmds.filter(c => c.type !== 'clear')
-            if (hasClear) setDrawCommands(drawable)
-            else setDrawCommands(prev => [...prev, ...drawable])
-          }
-        } else {
-          const t: string = chunk.text || chunk.speech || ''
-          if (t) fullResponse += t
+        let say = (beat.say || '').trim()
+        // Strip filler openers even if the LLM slipped one through. Keep draws.
+        if (DOUBT_FILLER_RE.test(say)) { say = '' }
+        if (say && !mutedRef.current) {
+          spokenSoFar = spokenSoFar ? `${spokenSoFar} ${say}` : say
+          setInstructorMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: spokenSoFar } : m))
+          setDoubtMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: spokenSoFar } : m))
+          setLiveTranscript(say)
+          await speakAndWait(say)
+          if (isStale()) return
+          setLiveTranscript('')
+          spokenBeats++
         }
-        setInstructorMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: fullResponse } : m))
-        setDoubtMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: fullResponse } : m))
-        setLiveTranscript(fullResponse)
-
-        // Fire TTS on each new complete sentence
-        queueNewSentences(fullResponse)
+        if (i < beats.length - 1) await new Promise(r => setTimeout(r, 150))
       }
 
-      setIsStreaming(false)
-
-      // Speak any remaining text that didn't end with punctuation
-      const tail = fullResponse.slice(spokenUpTo).trim()
-      if (tail) {
-        ttsChain = ttsChain.then(() => speakAndWait(tail))
+      // Zero-beat fallback: instead of the awkward "lost my train of thought"
+      // apology, speak whatever raw text the model returned. Better to hear a
+      // slightly unstructured answer than nothing.
+      if (spokenBeats === 0) {
+        const fallback = (parsed.answer || raw).trim().replace(/[{}\[\]"]/g, '').slice(0, 400) || 'Let me try that again from another angle.'
+        setInstructorMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: fallback } : m))
+        setDoubtMessages(prev => prev.map(m => m.id === aiMsgId ? { ...m, text: fallback } : m))
+        setLiveTranscript(fallback)
+        if (!mutedRef.current) await speakAndWait(fallback)
+        setLiveTranscript('')
+        // Continue to the followup + confirmation listener — don't dead-end.
       }
 
-      // Wait for all queued TTS to finish before showing continue prompt
-      await ttsChain
+      // Speak the followup, then listen for confirmation
+      if (!mutedRef.current) {
+        setLiveTranscript(followup)
+        await speakAndWait(followup)
+      }
+      if (isStale()) return
       setLiveTranscript('')
-
-      setWaitingForContinue(true)
       setStatus('paused')
-      setLiveTranscript('Tap ▶ to continue the lesson')
-
+      setWaitingForContinue(true)
+      startConfirmationListener(studentQuestion)
     } catch (err) {
       console.error('Interrupt error:', err)
       setStatus('paused')
       setIsStreaming(false)
+      setLiveTranscript('Sorry — I had trouble with that. Tap ▶ to continue.')
+      setWaitingForContinue(true)
     }
   }, [topic, speakAndWait, cancelCurrentTTS])
 
@@ -635,6 +1158,13 @@ function ActiveSession() {
 
   // ---- Resume ---------------------------------------------------------------
   const handleResume = useCallback(() => {
+    // If a doubt cleared the board and the student hits Play (rather than saying
+    // "understood"), still restore the pre-doubt board so the lesson doesn't
+    // resume on a blank canvas.
+    if (preDoubtBoardRef.current) {
+      setDrawCommands(preDoubtBoardRef.current)
+      preDoubtBoardRef.current = null
+    }
     pausedRef.current = false
     setIsPaused(false)
     setStatus('teaching')
@@ -643,6 +1173,7 @@ function ActiveSession() {
     setLiveTranscript('')
     if (resumeResolverRef.current) { resumeResolverRef.current(); resumeResolverRef.current = null }
   }, [])
+  useEffect(() => { handleResumeRef.current = handleResume }, [handleResume])
 
   const handlePausePlay = useCallback(() => {
     if (isPaused) { handleResume() }
@@ -739,7 +1270,14 @@ function ActiveSession() {
   }, [cancelCurrentTTS, handleResume])
 
   const startMediaRecorderFallback = useCallback(async () => {
+    // SOFT PAUSE: cancel current TTS + freeze the loop between beats.
+    // Do NOT abort the narration fetch — the SSE stream needs to stay alive
+    // so we can resume the lesson after the doubt is answered. (Aborting here
+    // was the "session cuts short after a doubt" bug.)
     cancelCurrentTTS()
+    pausedRef.current = true
+    setIsPaused(true)
+    setStatus('paused')
 
     let stream: MediaStream
     try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }) }
@@ -754,11 +1292,13 @@ function ActiveSession() {
 
     rec.onstop = async () => {
       stream.getTracks().forEach(t => t.stop())
+      setIsRecording(false)
       const blob = new Blob(audioChunksRef.current, { type: mimeType })
       if (blob.size < 500) { setLiveTranscript('No audio. Try again.'); setTimeout(() => setLiveTranscript(''), 3000); return }
 
       setIsTranscribing(true)
       setLiveTranscript('Thinking...')
+      setStatus('thinking')
       try {
         const fd = new FormData()
         fd.append('audio', blob, 'recording.webm')
@@ -766,17 +1306,19 @@ function ActiveSession() {
         if (!res.ok) throw new Error(`${res.status}`)
         const data = await res.json()
         setIsTranscribing(false)
-        setLiveTranscript('')
         const trimmed = (data.text || '').trim()
         if (!trimmed || trimmed === '...' || trimmed.length < 2) {
           setLiveTranscript('No speech detected. Try again.')
           setTimeout(() => setLiveTranscript(''), 3000); return
         }
+        // Show what was heard while the answer is being generated
+        setLiveTranscript(`You: ${trimmed}`)
         const lower = trimmed.toLowerCase()
         if (lower.includes('continue') || lower.includes('yes') || lower.includes('go ahead') || lower.includes('carry on')) {
-          handleResume(); return
+          setLiveTranscript(''); handleResume(); return
         }
         await handleInterruptRef.current(trimmed)
+        setLiveTranscript('')
       } catch (err) {
         console.error('Transcription error:', err)
         setIsTranscribing(false)
@@ -788,11 +1330,9 @@ function ActiveSession() {
     mediaRecorderRef.current = rec
     rec.start(100)
     setIsRecording(true)
-    pausedRef.current = true; setIsPaused(true); setStatus('paused')
-    setLiveTranscript('Listening... tap mic again when done')
+    setLiveTranscript('🎙 Listening... tap mic when done')
     micTimeoutRef.current = setTimeout(() => {
       if (mediaRecorderRef.current?.state !== 'inactive') mediaRecorderRef.current?.stop()
-      setIsRecording(false)
     }, 30000)
   }, [cancelCurrentTTS, handleResume])
 
@@ -809,16 +1349,54 @@ function ActiveSession() {
       return
     }
 
-    // Detect SpeechRecognition support at call time (not at module load)
-    const hasSpeechAPI = typeof window !== 'undefined' &&
-      ((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition)
-
-    if (hasSpeechAPI) {
-      startSpeechAPIRecognition()
-    } else {
-      await startMediaRecorderFallback()
-    }
+    // Route STT through Sarvam (MediaRecorder → /api/transcribe).
+    // Web Speech API is bypassed so Hindi/English mixed input is handled server-side.
+    await startMediaRecorderFallback()
   }, [isRecording, startSpeechAPIRecognition, startMediaRecorderFallback])
+
+  // Capture a spoken quiz answer. Starts MediaRecorder, resolves with transcript
+  // when user taps mic again (via handleMicToggle) or after a 45s cap.
+  const captureQuizAnswer = useCallback(async (): Promise<string> => {
+    let stream: MediaStream
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }) }
+    catch { return '' }
+
+    const chunks: Blob[] = []
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus'
+      : MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/ogg'
+    const rec = new MediaRecorder(stream, { mimeType })
+    rec.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data) }
+
+    return new Promise<string>((resolve) => {
+      rec.onstop = async () => {
+        stream.getTracks().forEach(t => t.stop())
+        setIsRecording(false)
+        const blob = new Blob(chunks, { type: mimeType })
+        if (blob.size < 500) { resolve(''); return }
+        setIsTranscribing(true)
+        try {
+          const fd = new FormData()
+          fd.append('audio', blob, 'recording.webm')
+          const res = await fetch('/api/transcribe', { method: 'POST', body: fd })
+          setIsTranscribing(false)
+          if (!res.ok) { resolve(''); return }
+          const data = await res.json()
+          resolve((data.text || '').trim())
+        } catch {
+          setIsTranscribing(false)
+          resolve('')
+        }
+      }
+
+      mediaRecorderRef.current = rec
+      rec.start(100)
+      setIsRecording(true)
+      // Safety cap — 45s of answering is plenty.
+      micTimeoutRef.current = setTimeout(() => {
+        if (mediaRecorderRef.current?.state !== 'inactive') mediaRecorderRef.current?.stop()
+      }, 45000)
+    })
+  }, [])
 
   // ---- Narration loop -------------------------------------------------------
   const startNarration = useCallback(async (fromStepIndex: number) => {
@@ -827,6 +1405,9 @@ function ActiveSession() {
     // Reset spatial registry on fresh session start so prior session data
     // doesn't bleed into placement logic for the new session
     _placedBoxes = []
+    _placedShapes = []
+    _placedLines = []
+    _droppedShapes = []
 
     const controller = new AbortController()
     abortRef.current = controller
@@ -834,29 +1415,110 @@ function ActiveSession() {
     setStatus('teaching')
     setIsStreaming(true)
 
-    // Kick off Gemini stream in parallel with the canned intro line
-    const fetchPromise = fetch('/api/tutor', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: 'narrate', topic, currentStepIndex: fromStepIndex, totalSteps: 10, lastBoardText: '' }),
-      signal: controller.signal,
-    })
+    // First check the prefetch cache — hover-triggered narration may already
+    // be streaming. Cache hit = zero wait for Gemini TTFT.
+    const cached = fromStepIndex === 0 ? consumeNarrationCache(topic) : null
+    const fetchPromise: Promise<Response> = cached
+      ? Promise.resolve(cached)
+      : fetch('/api/tutor', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'narrate', topic, currentStepIndex: fromStepIndex, totalSteps: 8, lastBoardText: '' }),
+          signal: controller.signal,
+        })
 
-    // Speak an instant intro while the model warms up — only on first step
-    if (fromStepIndex === 0 && !mutedRef.current) {
-      const intro = `Alright, let's dive into ${topic}. Give me a moment to set up the board.`
+    // Non-blocking bridge line — covers Gemini TTFT so the student hears activity
+    // immediately. Topic-specific so it sets up the lesson concretely. Beat 1's
+    // speakAndWait hard-cancels this the moment the real lesson begins.
+    const TOPIC_INTROS: Record<string, string> = {
+      'Surface Areas & Volumes': "Let's start learning total surface area today. We'll take the example of a cylinder to help demonstrate it. Here we go.",
+      'Circles & Tangents': "Let's start learning about circles and tangents today. We'll use a bicycle wheel touching the ground as our example. Here we go.",
+    }
+    if (fromStepIndex === 0 && !mutedRef.current && !cached) {
+      const intro = TOPIC_INTROS[topic] || `Alright — ${topic}. Here we go.`
       setLiveTranscript(intro)
       setInstructorMessages(prev => [...prev, { id: uid('instr'), role: 'instructor', text: intro, timestamp: Date.now() }])
-      try { await speakAndWait(intro) } catch { /* ignore */ }
-      setLiveTranscript('')
+      speakAndWait(intro).catch(() => {})
     }
+    const introPromise: Promise<void> = Promise.resolve()
 
     try {
       const response = await fetchPromise
-      if (!response.ok) throw new Error('Narration fetch failed')
+      if (!response.ok) throw new Error(`Narration fetch failed: ${response.status}`)
       setStatus('teaching')
 
+      // Wait for the intro TTS to finish speaking before we let Beat 1 speak,
+      // so the two audios don't collide. But the SSE stream is already flowing
+      // in the background — no wait time lost.
+      await introPromise
+      setLiveTranscript('')
+
+      let receivedAnyChunk = false
       for await (const chunk of parseSSE(response)) {
+        receivedAnyChunk = true
+
+        // Final quiz — end of lesson. Ask, capture spoken answer, LLM-judge, appreciate, complete.
+        if (chunk.type === 'final_quiz') {
+          setIsStreaming(false)
+          const q: string = chunk.question || ''
+          const modelAnswer: string = chunk.modelAnswer || ''
+          setInstructorMessages(prev => [...prev, { id: uid('instr'), role: 'instructor', text: q, timestamp: Date.now() }])
+          setLiveTranscript(q)
+          if (!mutedRef.current) await speakAndWait(q)
+
+          // Auto-open mic. Student taps mic again (or 30s timeout) to submit.
+          setLiveTranscript('🎙 Answer aloud — tap mic when done')
+          const answer = await captureQuizAnswer()
+
+          if (!answer) {
+            setLiveTranscript('')
+            setIsSessionComplete(true)
+            narrationActiveRef.current = false
+            break
+          }
+
+          setLiveTranscript(`You: ${answer}`)
+          setStatus('thinking')
+
+          // LLM judge
+          let feedback = "Great effort! Let's move on."
+          let correct = false
+          try {
+            const gradeRes = await fetch('/api/tutor', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ mode: 'grade', topic, currentStepIndex: 0, totalSteps: 10, lastBoardText: '', quizQuestion: q, studentAnswer: answer, modelAnswer }),
+            })
+            if (gradeRes.ok) {
+              const raw = await gradeRes.text()
+              // Grade endpoint streams SSE text-delta chunks — reassemble the JSON body.
+              const assembled = raw
+                .split('\n')
+                .filter(l => l.startsWith('data: '))
+                .map(l => { try { return JSON.parse(l.slice(6)) } catch { return null } })
+                .filter(Boolean)
+                .map((o: any) => o.type === 'text-delta' ? o.text : '')
+                .join('')
+              const match = assembled.match(/\{[\s\S]*\}/)
+              if (match) {
+                const parsed = JSON.parse(match[0])
+                correct = !!parsed.correct
+                feedback = parsed.feedback || feedback
+              }
+            }
+          } catch (e) {
+            console.error('Grade error:', e)
+          }
+
+          setInstructorMessages(prev => [...prev, { id: uid('instr'), role: 'instructor', text: feedback, timestamp: Date.now() }])
+          setLiveTranscript(feedback)
+          if (!mutedRef.current) await speakAndWait(feedback)
+          setLiveTranscript('')
+
+          setIsSessionComplete(true)
+          narrationActiveRef.current = false
+          break
+        }
 
         // Checkpoint
         if (chunk.type === 'checkpoint') {
@@ -896,8 +1558,18 @@ function ActiveSession() {
           if (pausedRef.current) { await waitForResume(); setStatus('teaching'); setIsStreaming(true) }
 
           const beat = beats[beatIdx]
-          const beatSay = beat.say || ''
+          let beatSay = beat.say || ''
           const beatDraw = beat.draw || []
+
+          // Safety net: strip filler openers even if the LLM slips them through.
+          // These phrases have caused past bugs where the lesson stalls or opens with
+          // "let me set up the board". If detected, we drop the say text entirely for
+          // this beat but KEEP the draw commands so the visual still lands.
+          const FILLER_RE = /\b(set up the board|start the board|give me a moment|allow me a moment|just a moment|hold on|one second|let me draw|let me begin|welcome to today's lesson|end of (?:today's |the )?lesson|that's the end|thanks for watching|class dismissed)\b/i
+          if (FILLER_RE.test(beatSay)) {
+            console.warn('[tutor] filler opener stripped:', beatSay)
+            beatSay = ''
+          }
           const isFirstBeat = beatIdx === 0
 
           // Normalize and convert this beat's draw commands
@@ -952,23 +1624,43 @@ function ActiveSession() {
 
       setIsStreaming(false)
       narrationActiveRef.current = false
-      setIsSessionComplete(true)
+      // If the stream ended without ever emitting a chunk, the LLM call silently
+      // failed (rate limit, network, empty response). Surface it to the user instead
+      // of silently marking the session complete — this was the "session doesn't start"
+      // bug's fallthrough behaviour.
+      if (!receivedAnyChunk) {
+        console.error('Narration stream ended with zero chunks — likely rate limit or upstream error')
+        setLiveTranscript('Couldn\'t reach the tutor. Please try again in a moment.')
+        setStatus('paused')
+      } else {
+        setIsSessionComplete(true)
+      }
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === 'AbortError') { /* intentional */ }
-      else console.error('Narration error:', err)
+      else {
+        console.error('Narration error:', err)
+        const msg = err instanceof Error ? err.message : String(err)
+        const friendly = /quota|429|rate/i.test(msg)
+          ? 'Daily lesson quota reached. Please try again tomorrow or upgrade.'
+          : `Tutor error: ${msg.slice(0, 120)}`
+        setLiveTranscript(friendly)
+        setStatus('paused')
+      }
       setIsStreaming(false)
       narrationActiveRef.current = false
     }
-  }, [topic, speakAndWait, waitForResume])
+  }, [topic, speakAndWait, waitForResume, captureQuizAnswer])
 
   // ---- Mount ----------------------------------------------------------------
+  // React 19 dev intentionally double-mounts effects (mount → cleanup → mount)
+  // to catch bugs. The old cleanup aborted the narration fetch mid-flight, which
+  // killed the lesson at ~3s. We now defer cleanup to a real unload/navigation
+  // (handled by handleExit), so mount 2 finds narrationActiveRef=true and skips
+  // re-starting — the original stream survives.
   useEffect(() => {
     startNarration(0)
-    return () => {
-      cancelTTS(); abortRef.current?.abort(); ttsCancelRef.current?.abort()
-      narrationActiveRef.current = false
-      if (micTimeoutRef.current) clearTimeout(micTimeoutRef.current)
-    }
+    // No cleanup that aborts the stream — exit is handled by handleExit + the
+    // browser unloading the page.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 

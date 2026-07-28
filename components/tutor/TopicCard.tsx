@@ -1,9 +1,9 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useRef, useState } from 'react'
+import { prefetch, isPrefetchable } from '@/lib/narration-cache'
 
-// Module-level guard: warmup fires at most once per browser session across all cards.
-// Prevents repeated POSTs on mouse-enter from pegging CPU and thrashing Turbopack workers.
+// Module-level guard: route-level warmup (204) fires at most once per session.
 let warmupFired = false
 
 type Difficulty = 'easy' | 'medium' | 'hard'
@@ -32,11 +32,14 @@ export default function TopicCard({
   onClick,
 }: TopicCardProps) {
   const [isHovered, setIsHovered] = useState(false)
+  const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const { color: diffColor, label: diffLabel } = difficultyConfig[difficulty]
 
   const handleHoverStart = () => {
     setIsHovered(true)
+
+    // Fire the free 204 route-warmup on the first hover of the session
     if (!warmupFired) {
       warmupFired = true
       try {
@@ -45,19 +48,50 @@ export default function TopicCard({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ topic: name, mode: 'narrate', warmup: true }),
           keepalive: true,
-        }).catch(() => { /* warmup is best-effort */ })
-      } catch {
-        // Silent failure — warmup is non-critical
-      }
+        }).catch(() => { /* best-effort */ })
+      } catch { /* noop */ }
     }
+
+    // Real Gemini prefetch — scoped to the two demo topics only, gated on
+    // 400ms hover to filter out fly-over cursors. Consumes 1 req from the
+    // 250/day Flash quota per real prefetch.
+    if (isPrefetchable(name)) {
+      if (prefetchTimerRef.current) clearTimeout(prefetchTimerRef.current)
+      prefetchTimerRef.current = setTimeout(() => { prefetch(name) }, 400)
+    }
+  }
+
+  const handleHoverEnd = () => {
+    setIsHovered(false)
+    if (prefetchTimerRef.current) {
+      clearTimeout(prefetchTimerRef.current)
+      prefetchTimerRef.current = null
+    }
+  }
+
+  // Unlock browser audio autoplay on the click gesture, before navigating away.
+  // A silent play() inside the user gesture grants Chrome/Safari permission for
+  // subsequent autoplay on this origin (survives the /tutor → /tutor/session nav).
+  const handleClick = () => {
+    try {
+      const a = new Audio(
+        'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA='
+      )
+      a.volume = 0
+      a.play().catch(() => { /* ignore — narration will retry on next gesture */ })
+    } catch { /* noop */ }
+    // Click-without-hover safety net — kicks off prefetch so the session page
+    // finds a cache entry when it mounts a moment later.
+    if (isPrefetchable(name)) prefetch(name)
+    onClick()
   }
 
   return (
     <button
-      onClick={onClick}
+      onClick={handleClick}
       onMouseEnter={handleHoverStart}
       onTouchStart={handleHoverStart}
-      onMouseLeave={() => setIsHovered(false)}
+      onMouseLeave={handleHoverEnd}
       style={{
         display: 'flex',
         flexDirection: 'column',
