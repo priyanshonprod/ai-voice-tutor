@@ -71,3 +71,9 @@ next-env.d.ts
 
 # docs
 /docs
+node_modules/
+.venv/
+__pycache__/
+.env
+*.log
+.wrangler/
